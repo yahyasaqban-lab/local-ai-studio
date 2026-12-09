@@ -1,0 +1,246 @@
+import Foundation
+
+enum ChatRole: String, Codable {
+    case system
+    case user
+    case assistant
+}
+
+enum StructuredOutputMode: String, Codable, CaseIterable, Identifiable {
+    case none = "Off"
+    case jsonObject = "JSON"
+    case customGbnf = "GBNF"
+    var id: String { rawValue }
+}
+
+enum BuiltInGrammars {
+    static let jsonObjectGbnf = """
+    root   ::= object
+    value  ::= object | array | string | number | ("true" | "false" | "null") ws
+
+    object ::=
+      "{" ws (
+                string ":" ws value
+        ("," ws string ":" ws value)*
+      )? "}" ws
+
+    array  ::=
+      "[" ws (
+                value
+        ("," ws value)*
+      )? "]" ws
+
+    string ::=
+      "\\"" (
+        [^"\\\\\\x7F\\x00-\\x1F] |
+        "\\\\" (["\\\\/bfnrt] | "u" [0-9a-fA-F]{4})
+      )* "\\"" ws
+
+    number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [1-9]{0,15})? ws
+    ws ::= | " " | "\\n" [ \\t]{0,20}
+    """
+
+    static let keyValueListGbnf = """
+    root ::= line+
+    line ::= key ": " value "\\n"
+    key  ::= [A-Za-z][A-Za-z0-9 _-]{1,30}
+    value ::= [^\\n]{1,160}
+    """
+
+    static let yesNoGbnf = """
+    root ::= ("yes" | "no")
+    """
+}
+
+struct GenerationMetrics: Codable, Equatable {
+    var promptTokens: Int = 0
+    var generatedTokens: Int = 0
+    var ttftMs: Int64 = 0
+    var totalMs: Int64 = 0
+
+    var tokensPerSecond: Double {
+        let decodeMs = max(1, totalMs - ttftMs)
+        guard generatedTokens > 0 else { return 0 }
+        return Double(generatedTokens) * 1000.0 / Double(decodeMs)
+    }
+}
+
+struct ChatMessage: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var role: ChatRole
+    var content: String
+    var timestamp: Date = Date()
+    var metrics: GenerationMetrics?
+}
+
+struct RunSettings: Codable, Equatable {
+    var temperature: Double = 0.7
+    var topP: Double = 0.9
+    var topK: Int = 40
+    var minP: Double = 0.05
+    var repeatPenalty: Double = 1.1
+    var maxTokens: Int = 1024
+    var contextLength: Int = 4096
+    var threads: Int = max(2, min(6, ProcessInfo.processInfo.processorCount / 2))
+    var gpuLayers: Int = -1 // Metal GPU acceleration by default on iPhone, iPad, and Mac
+    var seed: Int = -1
+    var stopSequences: [String] = []
+    var structuredOutputMode: StructuredOutputMode = .none
+    var customGrammar: String = ""
+
+    func resolvedGrammar() -> String {
+        switch structuredOutputMode {
+        case .none: return ""
+        case .jsonObject: return BuiltInGrammars.jsonObjectGbnf
+        case .customGbnf: return customGrammar.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+}
+
+struct ChatSession: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var title: String = "New Prompt"
+    var systemInstruction: String = "You are a helpful, concise AI assistant running locally on Apple Silicon."
+    var messages: [ChatMessage] = []
+    var settings: RunSettings = RunSettings()
+    var updatedAt: Date = Date()
+
+    func exportMarkdown() -> String {
+        var lines = ["# \(title)", ""]
+        if !systemInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines += ["## System Instructions", "", systemInstruction, ""]
+        }
+        lines += ["## Conversation", ""]
+        for msg in messages {
+            lines += [msg.role == .user ? "### User" : "### Model", "", msg.content, ""]
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    func exportJson() -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(self), let str = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return str
+    }
+}
+
+enum ModelSource: String, Codable {
+    case huggingFace
+    case localImport
+}
+
+struct LocalModel: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var name: String
+    var fileName: String
+    var filePath: String
+    var sizeBytes: Int64
+    var source: ModelSource
+    var repoId: String?
+    var quantization: String?
+    var addedAt: Date = Date()
+}
+
+struct NativeModelInfo: Codable, Equatable {
+    var description: String = ""
+    var sizeBytes: Int64 = 0
+    var paramCount: Int64 = 0
+    var trainContext: Int = 0
+    var activeContext: Int = 0
+    var hasChatTemplate: Bool = false
+    var llamaVersion: String = ""
+}
+
+enum RamFit {
+    case comfortable
+    case tight
+    case tooLarge
+}
+
+struct AppleDeviceSpecs {
+    let totalRamBytes: UInt64
+    let cpuCores: Int
+
+    static func current() -> AppleDeviceSpecs {
+        AppleDeviceSpecs(
+            totalRamBytes: ProcessInfo.processInfo.physicalMemory,
+            cpuCores: max(1, ProcessInfo.processInfo.processorCount)
+        )
+    }
+
+    func estimateFit(modelBytes: Int64) -> RamFit {
+        let estimated = Double(modelBytes) * 1.35
+        let total = Double(totalRamBytes)
+        #if os(iOS)
+        // iOS jetsam limit is stricter than macOS unified memory
+        if estimated <= total * 0.45 { return .comfortable }
+        if estimated <= total * 0.62 { return .tight }
+        return .tooLarge
+        #else
+        if estimated <= total * 0.60 { return .comfortable }
+        if estimated <= total * 0.78 { return .tight }
+        return .tooLarge
+        #endif
+    }
+}
+
+struct HfModelRepo: Identifiable, Equatable {
+    var id: String { repoId }
+    let repoId: String
+    let downloads: Int
+    let likes: Int
+}
+
+struct HfGgufFile: Identifiable, Equatable {
+    var id: String { "\(repoId)/\(fileName)" }
+    let repoId: String
+    let fileName: String
+    let sizeBytes: Int64
+    let downloadUrl: URL
+    let quantization: String?
+}
+
+struct CuratedModel: Identifiable {
+    var id: String { "\(repoId)/\(fileName)" }
+    let displayName: String
+    let repoId: String
+    let fileName: String
+    let approxSizeLabel: String
+    let approxSizeBytes: Int64
+    let quantization: String
+    let summary: String
+    let minRamGb: Int
+
+    var downloadUrl: URL {
+        URL(string: "https://huggingface.co/\(repoId)/resolve/main/\(fileName)?download=true")!
+    }
+}
+
+struct DownloadProgressItem: Identifiable {
+    let id: String
+    let displayName: String
+    var bytesDownloaded: Int64
+    var totalBytes: Int64
+
+    var fraction: Double {
+        guard totalBytes > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(bytesDownloaded) / Double(totalBytes)))
+    }
+}
+
+func formatByteCount(_ bytes: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+}
+
+func extractQuantTag(from fileName: String) -> String? {
+    let pattern = #"(?i)(IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[0-9A-Z_]+|F16|BF16|FP16)"#
+    guard let regex = try? NSRegularExpression(pattern: pattern),
+          let match = regex.firstMatch(in: fileName, range: NSRange(fileName.startIndex..., in: fileName)),
+          let range = Range(match.range, in: fileName) else {
+        return nil
+    }
+    return String(fileName[range]).uppercased()
+}

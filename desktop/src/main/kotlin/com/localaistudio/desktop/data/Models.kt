@@ -1,0 +1,269 @@
+package com.localaistudio.desktop.data
+
+import com.sun.management.OperatingSystemMXBean
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.lang.management.ManagementFactory
+import java.util.UUID
+
+@Serializable
+enum class ChatRole(val apiValue: String) {
+    SYSTEM("system"),
+    USER("user"),
+    ASSISTANT("assistant")
+}
+
+@Serializable
+enum class StructuredOutputMode {
+    NONE,
+    JSON_OBJECT,
+    CUSTOM_GBNF
+}
+
+object BuiltInGrammars {
+    val JSON_OBJECT_GBNF: String = """
+        root   ::= object
+        value  ::= object | array | string | number | ("true" | "false" | "null") ws
+
+        object ::=
+          "{" ws (
+                    string ":" ws value
+            ("," ws string ":" ws value)*
+          )? "}" ws
+
+        array  ::=
+          "[" ws (
+                    value
+            ("," ws value)*
+          )? "]" ws
+
+        string ::=
+          "\"" (
+            [^"\\\x7F\x00-\x1F] |
+            "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4})
+          )* "\"" ws
+
+        number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [1-9]{0,15})? ws
+        ws ::= | " " | "\n" [ \t]{0,20}
+    """.trimIndent()
+
+    val KEY_VALUE_LIST_GBNF: String = """
+        root ::= line+
+        line ::= key ": " value "\n"
+        key  ::= [A-Za-z][A-Za-z0-9 _-]{1,30}
+        value ::= [^\n]{1,160}
+    """.trimIndent()
+
+    val YES_NO_GBNF: String = """
+        root ::= ("yes" | "no")
+    """.trimIndent()
+}
+
+@Serializable
+data class GenerationMetrics(
+    val promptTokens: Int = 0,
+    val generatedTokens: Int = 0,
+    val ttftMs: Long = 0,
+    val totalMs: Long = 0
+) {
+    val tokensPerSecond: Float
+        get() {
+            val decodeMs = (totalMs - ttftMs).coerceAtLeast(1L)
+            return if (generatedTokens > 0) (generatedTokens * 1000f) / decodeMs else 0f
+        }
+}
+
+@Serializable
+data class ChatMessage(
+    val id: String = UUID.randomUUID().toString(),
+    val role: ChatRole,
+    val content: String,
+    val timestampMs: Long = System.currentTimeMillis(),
+    val metrics: GenerationMetrics? = null
+)
+
+@Serializable
+data class RunSettings(
+    val temperature: Float = 0.7f,
+    val topP: Float = 0.9f,
+    val topK: Int = 40,
+    val minP: Float = 0.05f,
+    val repeatPenalty: Float = 1.1f,
+    val maxTokens: Int = 2048,
+    val contextLength: Int = 8192,
+    val threads: Int = defaultCpuThreads(),
+    val gpuLayers: Int = defaultGpuLayers(),
+    val seed: Int = -1,
+    val stopSequences: List<String> = emptyList(),
+    val structuredOutputMode: StructuredOutputMode = StructuredOutputMode.NONE,
+    val customGrammar: String = ""
+) {
+    fun resolveGrammarGbnf(): String = when (structuredOutputMode) {
+        StructuredOutputMode.NONE -> ""
+        StructuredOutputMode.JSON_OBJECT -> BuiltInGrammars.JSON_OBJECT_GBNF
+        StructuredOutputMode.CUSTOM_GBNF -> customGrammar.trim()
+    }
+}
+
+@Serializable
+data class ChatSession(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String = "Untitled Prompt",
+    val systemInstruction: String = "You are a helpful, concise AI assistant running locally on desktop hardware.",
+    val messages: List<ChatMessage> = emptyList(),
+    val settings: RunSettings = RunSettings(),
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+enum class ModelSource {
+    HUGGING_FACE,
+    LOCAL_IMPORT
+}
+
+@Serializable
+data class LocalModel(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val fileName: String,
+    val filePath: String,
+    val sizeBytes: Long,
+    val source: ModelSource,
+    val repoId: String? = null,
+    val quantization: String? = null,
+    val addedAtMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class NativeModelInfo(
+    val description: String = "",
+    val sizeBytes: Long = 0L,
+    val paramCount: Long = 0L,
+    val trainContext: Int = 0,
+    val activeContext: Int = 0,
+    val hasChatTemplate: Boolean = false,
+    val llamaVersion: String = ""
+)
+
+data class HostSpecs(
+    val osName: String,
+    val arch: String,
+    val totalRamBytes: Long,
+    val freeRamBytes: Long,
+    val cpuCores: Int,
+    val freeStorageBytes: Long
+) {
+    fun estimateFit(modelBytes: Long): RamFit {
+        val estimated = (modelBytes * 1.3).toLong()
+        return when {
+            estimated <= totalRamBytes * 0.55 -> RamFit.COMFORTABLE
+            estimated <= totalRamBytes * 0.78 -> RamFit.TIGHT
+            else -> RamFit.TOO_LARGE
+        }
+    }
+}
+
+enum class RamFit { COMFORTABLE, TIGHT, TOO_LARGE }
+
+data class HfModelRepo(
+    val repoId: String,
+    val downloads: Long,
+    val likes: Int
+)
+
+data class HfGgufFile(
+    val repoId: String,
+    val fileName: String,
+    val sizeBytes: Long,
+    val downloadUrl: String,
+    val quantization: String?
+)
+
+data class CuratedModel(
+    val displayName: String,
+    val repoId: String,
+    val fileName: String,
+    val approxSizeLabel: String,
+    val approxSizeBytes: Long,
+    val quantization: String,
+    val summary: String,
+    val minRamGb: Int
+) {
+    val downloadUrl: String
+        get() = "https://huggingface.co/$repoId/resolve/main/$fileName?download=true"
+}
+
+data class DownloadTaskState(
+    val taskId: String,
+    val displayName: String,
+    val bytesDownloaded: Long,
+    val totalBytes: Long
+) {
+    val progress: Float
+        get() = if (totalBytes > 0L) (bytesDownloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+object SessionExporter {
+    private val prettyJson = Json { prettyPrint = true; encodeDefaults = true }
+
+    fun toMarkdown(session: ChatSession): String = buildString {
+        appendLine("# ${session.title}")
+        appendLine()
+        if (session.systemInstruction.isNotBlank()) {
+            appendLine("## System Instructions")
+            appendLine()
+            appendLine(session.systemInstruction.trim())
+            appendLine()
+        }
+        appendLine("## Conversation")
+        appendLine()
+        session.messages.forEach { msg ->
+            appendLine(if (msg.role == ChatRole.USER) "### User" else "### Model")
+            appendLine()
+            appendLine(msg.content)
+            appendLine()
+        }
+    }.trim()
+
+    fun toJson(session: ChatSession): String = prettyJson.encodeToString(session)
+}
+
+fun isMacOs(): Boolean = System.getProperty("os.name").orEmpty().lowercase().contains("mac")
+fun isWindows(): Boolean = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+
+fun defaultCpuThreads(): Int = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 12)
+fun defaultGpuLayers(): Int = if (isMacOs()) -1 else 0
+
+fun queryHostSpecs(storageDir: File): HostSpecs {
+    val osBean = ManagementFactory.getOperatingSystemMXBean() as? OperatingSystemMXBean
+    val totalRam = osBean?.totalMemorySize ?: (8L * 1024 * 1024 * 1024)
+    val freeRam = osBean?.freeMemorySize ?: (4L * 1024 * 1024 * 1024)
+    return HostSpecs(
+        osName = System.getProperty("os.name").orEmpty(),
+        arch = System.getProperty("os.arch").orEmpty(),
+        totalRamBytes = totalRam,
+        freeRamBytes = freeRam,
+        cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1),
+        freeStorageBytes = storageDir.usableSpace
+    )
+}
+
+fun formatBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val kb = 1024.0
+    val mb = kb * 1024.0
+    val gb = mb * 1024.0
+    return when {
+        bytes >= gb -> String.format("%.2f GB", bytes / gb)
+        bytes >= mb -> String.format("%.1f MB", bytes / mb)
+        bytes >= kb -> String.format("%.0f KB", bytes / kb)
+        else -> "$bytes B"
+    }
+}
+
+fun extractQuantizationTag(fileName: String): String? {
+    val regex = Regex("""(?i)(IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[0-9A-Z_]+|F16|BF16|FP16)""")
+    return regex.find(fileName)?.value?.uppercase()
+}

@@ -1,0 +1,348 @@
+import Foundation
+import SwiftUI
+
+@MainActor
+final class StudioViewModel: ObservableObject {
+    @Published var sessions: [ChatSession] = []
+    @Published var activeSessionId: UUID?
+    @Published var installedModels: [LocalModel] = []
+    @Published var engineState: AppleEngineState = .idle
+    @Published var streamingBuffer: String = ""
+    @Published var noticeBanner: String?
+
+    @Published var activeDownloads: [String: DownloadProgressItem] = [:]
+    @Published var hfSearchQuery: String = ""
+    @Published var hfSearchResults: [HfModelRepo] = []
+    @Published var isSearchingHf: Bool = false
+    @Published var selectedRepo: HfModelRepo?
+    @Published var selectedRepoFiles: [HfGgufFile] = []
+    @Published var isLoadingRepoFiles: Bool = false
+    @Published var hfToken: String = ""
+
+    let deviceSpecs = AppleDeviceSpecs.current()
+    let store: StudioStore
+    let hfService: HuggingFaceService
+    let engine: LlamaEngineService
+
+    private var generationTask: Task<Void, Never>?
+    private var downloadTasks: [String: Task<Void, Never>] = [:]
+
+    var activeSession: ChatSession? {
+        sessions.first { $0.id == activeSessionId } ?? sessions.first
+    }
+
+    var curatedModels: [CuratedModel] {
+        hfService.curatedModels
+    }
+
+    init() {
+        let store = StudioStore()
+        self.store = store
+        self.hfService = HuggingFaceService(store: store)
+        self.engine = LlamaEngineService()
+        self.installedModels = store.loadModels()
+        self.sessions = store.loadSessions()
+        self.activeSessionId = self.sessions.first?.id
+        self.hfToken = store.loadHfToken()
+    }
+
+    func showNotice(_ text: String) {
+        noticeBanner = text
+        Task {
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if noticeBanner == text {
+                noticeBanner = nil
+            }
+        }
+    }
+
+    func createNewSession() {
+        stopGeneration()
+        engine.clearKvCache()
+        let baseSettings = activeSession?.settings ?? RunSettings()
+        let fresh = ChatSession(title: "New Prompt", settings: baseSettings)
+        sessions.insert(fresh, at: 0)
+        activeSessionId = fresh.id
+        streamingBuffer = ""
+        store.saveSessions(sessions)
+    }
+
+    func selectSession(_ id: UUID) {
+        guard id != activeSessionId else { return }
+        stopGeneration()
+        engine.clearKvCache()
+        activeSessionId = id
+        streamingBuffer = ""
+    }
+
+    func deleteSession(_ id: UUID) {
+        if sessions.count <= 1 {
+            clearActiveSession()
+            return
+        }
+        sessions.removeAll { $0.id == id }
+        if activeSessionId == id {
+            engine.clearKvCache()
+            activeSessionId = sessions.first?.id
+        }
+        store.saveSessions(sessions)
+    }
+
+    func clearActiveSession() {
+        stopGeneration()
+        engine.clearKvCache()
+        mutateActiveSession { s in
+            s.title = "New Prompt"
+            s.messages = []
+            s.updatedAt = Date()
+        }
+    }
+
+    func updateSystemInstruction(_ text: String) {
+        mutateActiveSession { s in
+            s.systemInstruction = text
+            s.updatedAt = Date()
+        }
+    }
+
+    func updateRunSettings(_ updated: RunSettings) {
+        let previous = activeSession?.settings
+        mutateActiveSession { s in
+            s.settings = updated
+            s.updatedAt = Date()
+        }
+        if case let .ready(model, _) = engineState, let prev = previous {
+            if prev.contextLength != updated.contextLength ||
+                prev.threads != updated.threads ||
+                prev.gpuLayers != updated.gpuLayers {
+                loadModel(model)
+            }
+        }
+    }
+
+    func resetRunSettings() {
+        updateRunSettings(RunSettings())
+    }
+
+    func sendUserMessage(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        guard case .ready = engineState else {
+            showNotice("Load a local GGUF model first in Models.")
+            return
+        }
+        mutateActiveSession { s in
+            if s.messages.isEmpty {
+                s.title = String(text.replacingOccurrences(of: "\n", with: " ").prefix(42))
+            }
+            s.messages.append(ChatMessage(role: .user, content: text))
+            s.updatedAt = Date()
+        }
+        runAssistantTurn()
+    }
+
+    func regenerateLastResponse() {
+        guard case .ready = engineState else { return }
+        stopGeneration()
+        mutateActiveSession { s in
+            if s.messages.last?.role == .assistant {
+                s.messages.removeLast()
+            }
+        }
+        runAssistantTurn()
+    }
+
+    func stopGeneration() {
+        engine.cancelGeneration()
+    }
+
+    private func runAssistantTurn() {
+        guard let session = activeSession,
+              case let .ready(model, info) = engineState else { return }
+
+        generationTask?.cancel()
+        streamingBuffer = ""
+        engineState = .generating(model, info)
+
+        generationTask = Task {
+            var accumulated = ""
+            var finalMetrics: GenerationMetrics?
+            var errorMsg: String?
+
+            let stream = engine.generateChat(
+                systemInstruction: session.systemInstruction,
+                messages: session.messages,
+                settings: session.settings
+            )
+
+            for await event in stream {
+                switch event {
+                case let .token(piece):
+                    accumulated += piece
+                    streamingBuffer = accumulated
+                case let .completed(metrics):
+                    finalMetrics = metrics
+                case let .failed(msg):
+                    errorMsg = msg
+                }
+            }
+
+            let trimmed = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                mutateActiveSession { s in
+                    s.messages.append(ChatMessage(role: .assistant, content: trimmed, metrics: finalMetrics))
+                    s.updatedAt = Date()
+                }
+            }
+
+            streamingBuffer = ""
+            engineState = .ready(model, info)
+            if let errorMsg {
+                showNotice(errorMsg)
+            }
+        }
+    }
+
+    func loadModel(_ model: LocalModel) {
+        stopGeneration()
+        let settings = activeSession?.settings ?? RunSettings()
+        engineState = .loading(model)
+        Task {
+            do {
+                let info = try await engine.loadModel(model: model, settings: settings)
+                engineState = .ready(model, info)
+                showNotice("Loaded \(model.name)")
+            } catch {
+                engineState = .error(error.localizedDescription)
+                showNotice(error.localizedDescription)
+            }
+        }
+    }
+
+    func unloadModel() {
+        stopGeneration()
+        Task {
+            await engine.unloadModel()
+            engineState = .idle
+            showNotice("Unloaded model")
+        }
+    }
+
+    func deleteModel(_ model: LocalModel) {
+        Task {
+            if case let .ready(active, _) = engineState, active.id == model.id {
+                await engine.unloadModel()
+                engineState = .idle
+            }
+            installedModels = store.deleteModel(model)
+            showNotice("Deleted \(model.name)")
+        }
+    }
+
+    func importLocalFile(_ url: URL) {
+        do {
+            let model = try store.importLocalGguf(from: url)
+            installedModels = store.loadModels()
+            showNotice("Imported \(model.name)")
+        } catch {
+            showNotice(error.localizedDescription)
+        }
+    }
+
+    func searchHuggingFace() {
+        let q = hfSearchQuery
+        isSearchingHf = true
+        selectedRepo = nil
+        selectedRepoFiles = []
+        Task {
+            defer { isSearchingHf = false }
+            do {
+                hfSearchResults = try await hfService.searchRepos(query: q, hfToken: hfToken)
+            } catch {
+                showNotice(error.localizedDescription)
+            }
+        }
+    }
+
+    func inspectRepo(_ repo: HfModelRepo) {
+        selectedRepo = repo
+        selectedRepoFiles = []
+        isLoadingRepoFiles = true
+        Task {
+            defer { isLoadingRepoFiles = false }
+            do {
+                selectedRepoFiles = try await hfService.listGgufFiles(repoId: repo.repoId, hfToken: hfToken)
+            } catch {
+                showNotice(error.localizedDescription)
+            }
+        }
+    }
+
+    func downloadCurated(_ item: CuratedModel) {
+        startDownload(repoId: item.repoId, fileName: item.fileName, url: item.downloadUrl, displayName: item.displayName, expected: item.approxSizeBytes)
+    }
+
+    func downloadHfFile(_ file: HfGgufFile) {
+        let stem = (file.fileName as NSString).deletingPathExtension
+        startDownload(repoId: file.repoId, fileName: file.fileName, url: file.downloadUrl, displayName: stem, expected: file.sizeBytes)
+    }
+
+    func cancelDownload(_ id: String) {
+        downloadTasks[id]?.cancel()
+        downloadTasks.removeValue(forKey: id)
+        activeDownloads.removeValue(forKey: id)
+        showNotice("Download paused (partial file kept for resume)")
+    }
+
+    func saveHfToken(_ token: String) {
+        store.saveHfToken(token)
+        hfToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        showNotice(hfToken.isEmpty ? "HF token cleared" : "HF token saved")
+    }
+
+    private func startDownload(repoId: String, fileName: String, url: URL, displayName: String, expected: Int64) {
+        let id = "\(repoId)/\(fileName)"
+        guard downloadTasks[id] == nil else { return }
+
+        activeDownloads[id] = DownloadProgressItem(id: id, displayName: displayName, bytesDownloaded: 0, totalBytes: expected)
+
+        let token = hfToken
+        downloadTasks[id] = Task {
+            defer {
+                downloadTasks.removeValue(forKey: id)
+                activeDownloads.removeValue(forKey: id)
+            }
+            do {
+                let model = try await hfService.downloadModel(
+                    repoId: repoId,
+                    fileName: fileName,
+                    downloadUrl: url,
+                    displayName: displayName,
+                    hfToken: token
+                ) { dl, total in
+                    Task { @MainActor [weak self] in
+                        self?.activeDownloads[id] = DownloadProgressItem(
+                            id: id,
+                            displayName: displayName,
+                            bytesDownloaded: dl,
+                            totalBytes: total
+                        )
+                    }
+                }
+                installedModels = store.loadModels()
+                showNotice("Downloaded \(model.name)")
+            } catch is CancellationError {
+            } catch {
+                showNotice(error.localizedDescription)
+            }
+        }
+    }
+
+    private func mutateActiveSession(_ mutate: (inout ChatSession) -> Void) {
+        guard let activeId = activeSession?.id,
+              let idx = sessions.firstIndex(where: { $0.id == activeId }) else { return }
+        mutate(&sessions[idx])
+        sessions.sort { $0.updatedAt > $1.updatedAt }
+        store.saveSessions(sessions)
+    }
+}

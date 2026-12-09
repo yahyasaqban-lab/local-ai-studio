@@ -1,0 +1,255 @@
+package com.localaistudio.app.data
+
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.RandomAccessFile
+
+@Serializable
+private data class SecretsStore(
+    val huggingFaceToken: String = ""
+)
+
+class StudioRepository(private val context: Context) {
+
+    private val json = Json {
+        prettyPrint = true
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    val modelsDir: File
+        get() = File(context.filesDir, "models").apply { mkdirs() }
+
+    private val modelsIndexFile: File
+        get() = File(context.filesDir, "models_index.json")
+
+    private val sessionsFile: File
+        get() = File(context.filesDir, "sessions.json")
+
+    private val secretsFile: File
+        get() = File(context.filesDir, "studio_secrets.json")
+
+    suspend fun loadModels(): List<LocalModel> = withContext(Dispatchers.IO) {
+        val saved = readJsonOrDefault<List<LocalModel>>(modelsIndexFile) { emptyList() }
+        val existing = saved.filter { File(it.filePath).exists() && File(it.filePath).length() > 0 }
+
+        // Discover any .gguf files placed manually into app-private modelsDir
+        val knownPaths = existing.map { it.filePath }.toSet()
+        val discovered = modelsDir.listFiles()
+            ?.filter { it.isFile && it.extension.equals("gguf", ignoreCase = true) && it.absolutePath !in knownPaths }
+            ?.filter { hasValidGgufHeader(it) }
+            ?.map { file ->
+                LocalModel(
+                    name = file.nameWithoutExtension,
+                    fileName = file.name,
+                    filePath = file.absolutePath,
+                    sizeBytes = file.length(),
+                    source = ModelSource.LOCAL_IMPORT,
+                    quantization = extractQuantizationTag(file.name)
+                )
+            }
+            ?: emptyList()
+
+        val merged = (existing + discovered).sortedByDescending { it.addedAtMs }
+        if (merged.size != saved.size || discovered.isNotEmpty()) {
+            saveModels(merged)
+        }
+        merged
+    }
+
+    suspend fun saveModels(models: List<LocalModel>) = withContext(Dispatchers.IO) {
+        writeJsonAtomic(modelsIndexFile, models)
+    }
+
+    suspend fun registerModel(model: LocalModel): List<LocalModel> = withContext(Dispatchers.IO) {
+        val current = loadModels().filterNot { it.filePath == model.filePath }
+        val updated = listOf(model) + current
+        saveModels(updated)
+        updated
+    }
+
+    suspend fun deleteModel(model: LocalModel): List<LocalModel> = withContext(Dispatchers.IO) {
+        val file = File(model.filePath)
+        // Only delete files inside our app-private models directory
+        if (file.canonicalPath.startsWith(modelsDir.canonicalPath) && file.exists()) {
+            file.delete()
+        }
+        val updated = loadModels().filterNot { it.id == model.id }
+        saveModels(updated)
+        updated
+    }
+
+    suspend fun importLocalGguf(
+        uri: Uri,
+        onProgress: (bytesCopied: Long, totalBytes: Long) -> Unit = { _, _ -> }
+    ): LocalModel = withContext(Dispatchers.IO) {
+        val (displayName, reportedSize) = queryDocumentMeta(uri)
+        val safeName = sanitizeModelFileName(displayName)
+        if (!safeName.endsWith(".gguf", ignoreCase = true)) {
+            throw IOException("Selected file must have a .gguf extension (got: $safeName)")
+        }
+
+        val targetFile = uniqueTargetFile(modelsDir, safeName)
+        val tempFile = File(modelsDir, "${targetFile.name}.import.part")
+
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val header = ByteArray(4)
+                val headerRead = input.read(header)
+                if (headerRead < 4 || !isGgufMagic(header)) {
+                    throw IOException("Invalid GGUF file: missing GGUF magic header.")
+                }
+
+                FileOutputStream(tempFile).use { output ->
+                    output.write(header, 0, headerRead)
+                    var copied = headerRead.toLong()
+                    val buffer = ByteArray(256 * 1024)
+                    var lastReport = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        output.write(buffer, 0, read)
+                        copied += read
+                        if (copied - lastReport >= 2 * 1024 * 1024) {
+                            onProgress(copied, reportedSize)
+                            lastReport = copied
+                        }
+                    }
+                    output.flush()
+                    onProgress(copied, reportedSize.coerceAtLeast(copied))
+                }
+            } ?: throw IOException("Unable to open selected file stream.")
+
+            if (!tempFile.renameTo(targetFile)) {
+                throw IOException("Failed to finalize imported model file.")
+            }
+
+            val model = LocalModel(
+                name = targetFile.nameWithoutExtension,
+                fileName = targetFile.name,
+                filePath = targetFile.absolutePath,
+                sizeBytes = targetFile.length(),
+                source = ModelSource.LOCAL_IMPORT,
+                quantization = extractQuantizationTag(targetFile.name)
+            )
+            registerModel(model)
+            model
+        } catch (e: Exception) {
+            if (tempFile.exists()) tempFile.delete()
+            throw e
+        }
+    }
+
+    suspend fun loadSessions(defaultThreads: Int): List<ChatSession> = withContext(Dispatchers.IO) {
+        val loaded = readJsonOrDefault<List<ChatSession>>(sessionsFile) { emptyList() }
+        if (loaded.isEmpty()) {
+            val initial = listOf(
+                ChatSession(
+                    title = "New Prompt",
+                    settings = RunSettings(threads = defaultThreads)
+                )
+            )
+            saveSessions(initial)
+            initial
+        } else {
+            loaded.sortedByDescending { it.updatedAtMs }
+        }
+    }
+
+    suspend fun saveSessions(sessions: List<ChatSession>) = withContext(Dispatchers.IO) {
+        writeJsonAtomic(sessionsFile, sessions)
+    }
+
+    suspend fun loadHuggingFaceToken(): String = withContext(Dispatchers.IO) {
+        readJsonOrDefault(secretsFile) { SecretsStore() }.huggingFaceToken
+    }
+
+    suspend fun saveHuggingFaceToken(token: String) = withContext(Dispatchers.IO) {
+        writeJsonAtomic(secretsFile, SecretsStore(huggingFaceToken = token.trim()))
+    }
+
+    fun sanitizeModelFileName(rawName: String): String {
+        val base = rawName.substringAfterLast('/').substringAfterLast('\\').trim()
+        val cleaned = base.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val nonEmpty = cleaned.ifBlank { "imported_model.gguf" }
+        return nonEmpty.removePrefix(".")
+    }
+
+    fun hasValidGgufHeader(file: File): Boolean {
+        if (!file.exists() || file.length() < 4) return false
+        return try {
+            RandomAccessFile(file, "r").use { raf ->
+                val magic = ByteArray(4)
+                raf.readFully(magic)
+                isGgufMagic(magic)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isGgufMagic(bytes: ByteArray): Boolean {
+        return bytes.size >= 4 &&
+            bytes[0] == 'G'.code.toByte() &&
+            bytes[1] == 'G'.code.toByte() &&
+            bytes[2] == 'U'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte()
+    }
+
+    private fun uniqueTargetFile(dir: File, fileName: String): File {
+        var candidate = File(dir, fileName)
+        if (!candidate.exists()) return candidate
+        val stem = fileName.substringBeforeLast('.')
+        var idx = 2
+        while (candidate.exists()) {
+            candidate = File(dir, "${stem}_$idx.gguf")
+            idx++
+        }
+        return candidate
+    }
+
+    private fun queryDocumentMeta(uri: Uri): Pair<String, Long> {
+        var name = "imported_model.gguf"
+        var size = -1L
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                    name = cursor.getString(nameIdx)
+                }
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                    size = cursor.getLong(sizeIdx)
+                }
+            }
+        }
+        return name to size
+    }
+
+    private inline fun <reified T> readJsonOrDefault(file: File, defaultProvider: () -> T): T {
+        if (!file.exists()) return defaultProvider()
+        return try {
+            json.decodeFromString<T>(file.readText())
+        } catch (_: Exception) {
+            defaultProvider()
+        }
+    }
+
+    private inline fun <reified T> writeJsonAtomic(target: File, data: T) {
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        tmp.writeText(json.encodeToString(data))
+        if (!tmp.renameTo(target)) {
+            target.writeText(tmp.readText())
+            tmp.delete()
+        }
+    }
+}

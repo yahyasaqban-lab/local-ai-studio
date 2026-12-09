@@ -1,0 +1,29 @@
+# OS & IDE
+.DS_Store
+.idea/
+*.iml
+.vscode/
+
+# Gradle & Android
+.gradle/
+.kotlin/
+local.properties
+**/build/
+**/.cxx/
+captures/
+*.apk
+*.aab
+
+# Native / CMake / Swift / Xcode
+third_party/llama.cpp/
+desktop/native/build/
+desktop/src/main/resources/native/
+apple/.build/
+apple/.swiftpm/
+apple/DerivedData/
+apple/*.xcodeproj/
+apple/*.xcworkspace/
+
+# Model weights
+*.gguf
+*.bin

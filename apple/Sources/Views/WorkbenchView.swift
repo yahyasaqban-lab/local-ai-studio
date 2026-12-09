@@ -1,0 +1,313 @@
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
+
+func copyToClipboard(_ text: String) {
+    #if canImport(UIKit)
+    UIPasteboard.general.string = text
+    #elseif canImport(AppKit)
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+    #endif
+}
+
+struct WorkbenchView: View {
+    @ObservedObject var viewModel: StudioViewModel
+    let onOpenModels: () -> Void
+    let onToggleSettings: () -> Void
+
+    @State private var composerText = ""
+    @State private var systemExpanded = false
+
+    private let systemPresets: [(String, String)] = [
+        ("Assistant", "You are a helpful, concise AI assistant running locally on Apple Silicon."),
+        ("Code Expert", "You are a senior software engineer. Provide clean, idiomatic code with brief explanations."),
+        ("JSON Strict", "Return ONLY valid JSON matching the requested schema."),
+        ("Tutor", "Explain concepts step by step with concise examples.")
+    ]
+
+    var body: some View {
+        let session = viewModel.activeSession
+        let isReady: Bool = {
+            if case .ready = viewModel.engineState { return true }
+            return false
+        }()
+        let isGenerating: Bool = {
+            if case .generating = viewModel.engineState { return true }
+            return false
+        }()
+
+        VStack(spacing: 0) {
+            // Collapsible System Instructions
+            if let session {
+                DisclosureGroup(isExpanded: $systemExpanded) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(systemPresets, id: \.0) { preset in
+                                    Button(preset.0) {
+                                        viewModel.updateSystemInstruction(preset.1)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                        TextEditor(text: Binding(
+                            get: { session.systemInstruction },
+                            set: { viewModel.updateSystemInstruction($0) }
+                        ))
+                        .frame(minHeight: 56, maxHeight: 110)
+                        .font(.subheadline)
+                        .padding(6)
+                        .background(Color.secondary.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .padding(.top, 6)
+                } label: {
+                    HStack {
+                        Text("SYSTEM INSTRUCTIONS")
+                            .font(.caption.monospaced().bold())
+                            .foregroundStyle(.blue)
+                        if !systemExpanded {
+                            Text(session.systemInstruction)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial)
+
+                // Quick parameters bar
+                HStack(spacing: 8) {
+                    ParamChip(text: String(format: "T=%.2f", session.settings.temperature))
+                    ParamChip(text: String(format: "P=%.2f", session.settings.topP))
+                    ParamChip(text: "CTX=\(session.settings.contextLength / 1024)K")
+                    if session.settings.structuredOutputMode != .none {
+                        ParamChip(text: session.settings.structuredOutputMode.rawValue)
+                    }
+                    Spacer()
+                    Menu {
+                        Button("Copy as Markdown") {
+                            copyToClipboard(session.exportMarkdown())
+                            viewModel.showNotice("Copied prompt as Markdown")
+                        }
+                        Button("Copy as JSON") {
+                            copyToClipboard(session.exportJson())
+                            viewModel.showNotice("Copied prompt as JSON")
+                        }
+                        Divider()
+                        Button("Clear Conversation", role: .destructive) {
+                            viewModel.clearActiveSession()
+                        }
+                    } label: {
+                        Label("Export", systemImage: "chevron.left.forwardslash.chevron.right")
+                            .font(.caption)
+                    }
+                    Button(action: onToggleSettings) {
+                        Label("Settings", systemImage: "slider.horizontal.3")
+                            .font(.caption)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                Divider()
+            }
+
+            // Messages or empty state
+            if let session, !session.messages.isEmpty || isGenerating {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 12) {
+                            ForEach(session.messages) { msg in
+                                let isLastModel = msg.role == .assistant && msg.id == session.messages.last?.id
+                                TurnBubbleView(
+                                    message: msg,
+                                    canRegenerate: isLastModel && !isGenerating,
+                                    onCopy: {
+                                        copyToClipboard(msg.content)
+                                        viewModel.showNotice("Copied to clipboard")
+                                    },
+                                    onRegenerate: { viewModel.regenerateLastResponse() }
+                                )
+                                .id(msg.id)
+                            }
+
+                            if isGenerating {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(spacing: 8) {
+                                        ProgressView().controlSize(.small)
+                                        Text(viewModel.streamingBuffer.isEmpty ? "MODEL • PREFILLING..." : "MODEL • GENERATING...")
+                                            .font(.caption.monospaced().bold())
+                                            .foregroundStyle(.mint)
+                                    }
+                                    if !viewModel.streamingBuffer.isEmpty {
+                                        Text(LocalizedStringKey(viewModel.streamingBuffer))
+                                            .font(.body)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                                .background(Color.secondary.opacity(0.08))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .stroke(Color.blue.opacity(0.5), lineWidth: 1)
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                .id("streaming-turn")
+                            }
+                        }
+                        .padding(14)
+                    }
+                    .onChange(of: viewModel.streamingBuffer) { _, _ in
+                        withAnimation { proxy.scrollTo("streaming-turn", anchor: .bottom) }
+                    }
+                    .onChange(of: session.messages.count) { _, _ in
+                        if let lastId = session.messages.last?.id {
+                            withAnimation { proxy.scrollTo(lastId, anchor: .bottom) }
+                        }
+                    }
+                }
+            } else {
+                VStack(spacing: 14) {
+                    Spacer()
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 40))
+                        .foregroundStyle(.blue)
+                    Text("Local AI Studio")
+                        .font(.title2.bold())
+                    Text(isReady
+                         ? "Model loaded with Apple Metal GPU. Enter a prompt below to run completely offline."
+                         : "Download a GGUF model from Hugging Face or import a local .gguf file to get started.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                    if !isReady {
+                        Button(action: onOpenModels) {
+                            Label("Open Model Library", systemImage: "cpu")
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    Spacer()
+                }
+                .padding(24)
+            }
+
+            Divider()
+
+            // Composer bar
+            HStack(alignment: .bottom, spacing: 10) {
+                TextField(
+                    isReady ? "Type a prompt to run locally..." : "Load a local GGUF model first...",
+                    text: $composerText,
+                    axis: .vertical
+                )
+                .lineLimit(1...6)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    if isReady && !isGenerating && !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        let prompt = composerText
+                        composerText = ""
+                        viewModel.sendUserMessage(prompt)
+                    }
+                }
+
+                if isGenerating {
+                    Button(role: .destructive) {
+                        viewModel.stopGeneration()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                } else {
+                    Button {
+                        let prompt = composerText
+                        composerText = ""
+                        viewModel.sendUserMessage(prompt)
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!isReady || composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .padding(12)
+            .background(.ultraThinMaterial)
+        }
+    }
+}
+
+private struct ParamChip: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.caption2.monospaced())
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(Color.secondary.opacity(0.15))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+private struct TurnBubbleView: View {
+    let message: ChatMessage
+    let canRegenerate: Bool
+    let onCopy: () -> Void
+    let onRegenerate: () -> Void
+
+    var body: some View {
+        let isUser = message.role == .user
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(isUser ? "USER" : "MODEL")
+                    .font(.caption.monospaced().bold())
+                    .foregroundStyle(isUser ? .blue : .mint)
+                Spacer()
+                if canRegenerate {
+                    Button(action: onRegenerate) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button(action: onCopy) {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if isUser {
+                Text(message.content)
+                    .font(.body)
+                    .textSelection(.enabled)
+            } else {
+                Text(LocalizedStringKey(message.content))
+                    .font(.body)
+                    .textSelection(.enabled)
+            }
+
+            if let m = message.metrics {
+                Text(String(format: "%.1f tok/s • TTFT %lldms • %d in / %d out tok", m.tokensPerSecond, m.ttftMs, m.promptTokens, m.generatedTokens))
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(isUser ? Color.secondary.opacity(0.16) : Color.secondary.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+}
