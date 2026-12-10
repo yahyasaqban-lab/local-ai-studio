@@ -33,6 +33,7 @@ compose.desktop {
 
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi, TargetFormat.Deb)
+            modules("java.management", "jdk.management", "java.naming", "java.logging", "jdk.crypto.ec")
             packageName = "Local AI Studio"
             packageVersion = "1.0.0"
             description = "On-device AI Studio workbench powered by llama.cpp"
