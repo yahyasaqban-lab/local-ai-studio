@@ -59,7 +59,11 @@ class StudioRepository(private val context: Context) {
             }
             ?: emptyList()
 
-        val merged = (existing + discovered).sortedByDescending { it.addedAtMs }
+        val merged = (existing + discovered).sortedWith(
+            compareByDescending<LocalModel> { it.isPinned }
+                .thenBy { it.sortIndex }
+                .thenByDescending { it.addedAtMs }
+        )
         if (merged.size != saved.size || discovered.isNotEmpty()) {
             saveModels(merged)
         }

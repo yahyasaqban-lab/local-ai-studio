@@ -142,6 +142,8 @@ struct LocalModel: Identifiable, Codable, Equatable {
     var repoId: String?
     var quantization: String?
     var addedAt: Date = Date()
+    var isPinned: Bool = false
+    var sortIndex: Int = 0
 }
 
 struct NativeModelInfo: Codable, Equatable {
@@ -160,6 +162,40 @@ enum RamFit {
     case tooLarge
 }
 
+enum ModelAvailability: String {
+    case recommended = "Ready to Run"
+    case tight = "Tight RAM"
+    case insufficientRam = "Exceeds RAM"
+
+    var rank: Int {
+        switch self {
+        case .recommended: return 0
+        case .tight: return 1
+        case .insufficientRam: return 2
+        }
+    }
+}
+
+enum ModelSortOrder: String, CaseIterable, Identifiable {
+    case custom = "My Order"
+    case bestFit = "Best for Device"
+    case smallest = "Smallest"
+    case largest = "Largest"
+    case name = "Name A–Z"
+    var id: String { rawValue }
+}
+
+struct ModelCompatibility {
+    let availability: ModelAvailability
+    let estimatedRamBytes: Int64
+    let speedTier: String
+    let detail: String
+
+    var isRunnable: Bool {
+        availability == .recommended || availability == .tight
+    }
+}
+
 struct AppleDeviceSpecs {
     let totalRamBytes: UInt64
     let cpuCores: Int
@@ -171,19 +207,70 @@ struct AppleDeviceSpecs {
         )
     }
 
-    func estimateFit(modelBytes: Int64) -> RamFit {
-        let estimated = Double(modelBytes) * 1.35
-        let total = Double(totalRamBytes)
+    func effectiveRamBytes(overrideGb: Int?) -> Int64 {
+        if let gb = overrideGb {
+            return Int64(gb) * 1024 * 1024 * 1024
+        }
+        return Int64(totalRamBytes)
+    }
+
+    func evaluateCompatibility(
+        modelBytes: Int64,
+        contextLength: Int = 4096,
+        ramOverrideGb: Int? = nil
+    ) -> ModelCompatibility {
+        let targetRam = effectiveRamBytes(overrideGb: ramOverrideGb)
+        let kvEstimate = Int64(contextLength) * 90 * 1024
+        let estimatedRam = Int64(Double(modelBytes) * 1.22) + kvEstimate
+
+        let speedTier: String = {
+            if modelBytes <= 1_200_000_000 { return "Very Fast" }
+            if modelBytes <= 2_600_000_000 { return "Fast" }
+            if modelBytes <= 5_500_000_000 { return "Balanced" }
+            return "Heavy"
+        }()
+
         #if os(iOS)
-        // iOS jetsam limit is stricter than macOS unified memory
-        if estimated <= total * 0.45 { return .comfortable }
-        if estimated <= total * 0.62 { return .tight }
-        return .tooLarge
+        let comfortableRatio = 0.45
+        let tightRatio = 0.62
         #else
-        if estimated <= total * 0.60 { return .comfortable }
-        if estimated <= total * 0.78 { return .tight }
-        return .tooLarge
+        let comfortableRatio = 0.60
+        let tightRatio = 0.78
         #endif
+
+        let availability: ModelAvailability
+        if Double(estimatedRam) <= Double(targetRam) * comfortableRatio {
+            availability = .recommended
+        } else if Double(estimatedRam) <= Double(targetRam) * tightRatio {
+            availability = .tight
+        } else {
+            availability = .insufficientRam
+        }
+
+        let detail: String
+        switch availability {
+        case .recommended:
+            detail = "Est. \(formatByteCount(estimatedRam)) RAM • \(speedTier) on \(formatByteCount(targetRam))"
+        case .tight:
+            detail = "Est. \(formatByteCount(estimatedRam)) RAM • Tight fit, lower ctx if needed"
+        case .insufficientRam:
+            detail = "Est. \(formatByteCount(estimatedRam)) RAM • Exceeds \(formatByteCount(targetRam)) limit"
+        }
+
+        return ModelCompatibility(
+            availability: availability,
+            estimatedRamBytes: estimatedRam,
+            speedTier: speedTier,
+            detail: detail
+        )
+    }
+
+    func estimateFit(modelBytes: Int64) -> RamFit {
+        switch evaluateCompatibility(modelBytes: modelBytes).availability {
+        case .recommended: return .comfortable
+        case .tight: return .tight
+        case .insufficientRam: return .tooLarge
+        }
     }
 }
 

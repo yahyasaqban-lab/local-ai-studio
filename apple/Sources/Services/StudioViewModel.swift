@@ -18,6 +18,9 @@ final class StudioViewModel: ObservableObject {
     @Published var selectedRepoFiles: [HfGgufFile] = []
     @Published var isLoadingRepoFiles: Bool = false
     @Published var hfToken: String = ""
+    @Published var modelSortOrder: ModelSortOrder = .custom
+    @Published var runnableOnly: Bool = false
+    @Published var ramProfileOverrideGb: Int? = nil
 
     let deviceSpecs = AppleDeviceSpecs.current()
     let store: StudioStore
@@ -33,6 +36,121 @@ final class StudioViewModel: ObservableObject {
 
     var curatedModels: [CuratedModel] {
         hfService.curatedModels
+    }
+
+    func compatibility(for sizeBytes: Int64) -> ModelCompatibility {
+        deviceSpecs.evaluateCompatibility(
+            modelBytes: sizeBytes,
+            contextLength: activeSession?.settings.contextLength ?? 4096,
+            ramOverrideGb: ramProfileOverrideGb
+        )
+    }
+
+    var arrangedInstalledModels: [LocalModel] {
+        let filtered = runnableOnly ? installedModels.filter { compatibility(for: $0.sizeBytes).isRunnable } : installedModels
+        switch modelSortOrder {
+        case .custom:
+            return filtered.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return $0.sortIndex < $1.sortIndex
+            }
+        case .bestFit:
+            return filtered.sorted {
+                let a = compatibility(for: $0.sizeBytes).availability.rank
+                let b = compatibility(for: $1.sizeBytes).availability.rank
+                return a != b ? a < b : $0.sizeBytes > $1.sizeBytes
+            }
+        case .smallest:
+            return filtered.sorted { $0.sizeBytes < $1.sizeBytes }
+        case .largest:
+            return filtered.sorted { $0.sizeBytes > $1.sizeBytes }
+        case .name:
+            return filtered.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
+    }
+
+    var arrangedCuratedModels: [CuratedModel] {
+        let filtered = runnableOnly ? curatedModels.filter { compatibility(for: $0.approxSizeBytes).isRunnable } : curatedModels
+        switch modelSortOrder {
+        case .custom, .bestFit:
+            return filtered.sorted {
+                let a = compatibility(for: $0.approxSizeBytes).availability.rank
+                let b = compatibility(for: $1.approxSizeBytes).availability.rank
+                return a != b ? a < b : $0.approxSizeBytes > $1.approxSizeBytes
+            }
+        case .smallest:
+            return filtered.sorted { $0.approxSizeBytes < $1.approxSizeBytes }
+        case .largest:
+            return filtered.sorted { $0.approxSizeBytes > $1.approxSizeBytes }
+        case .name:
+            return filtered.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+        }
+    }
+
+    var arrangedRepoFiles: [HfGgufFile] {
+        let filtered = runnableOnly ? selectedRepoFiles.filter { compatibility(for: $0.sizeBytes).isRunnable } : selectedRepoFiles
+        switch modelSortOrder {
+        case .custom, .bestFit:
+            return filtered.sorted {
+                let a = compatibility(for: $0.sizeBytes).availability.rank
+                let b = compatibility(for: $1.sizeBytes).availability.rank
+                return a != b ? a < b : $0.sizeBytes > $1.sizeBytes
+            }
+        case .smallest:
+            return filtered.sorted { $0.sizeBytes < $1.sizeBytes }
+        case .largest:
+            return filtered.sorted { $0.sizeBytes > $1.sizeBytes }
+        case .name:
+            return filtered.sorted { $0.fileName.localizedCaseInsensitiveCompare($1.fileName) == .orderedAscending }
+        }
+    }
+
+    func togglePinModel(_ id: UUID) {
+        for idx in installedModels.indices where installedModels[idx].id == id {
+            installedModels[idx].isPinned.toggle()
+        }
+        reindexCustomOrder()
+    }
+
+    func moveModel(_ id: UUID, delta: Int) {
+        var ordered = installedModels.sorted {
+            if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+            return $0.sortIndex < $1.sortIndex
+        }
+        guard let idx = ordered.firstIndex(where: { $0.id == id }) else { return }
+        let target = max(0, min(ordered.count - 1, idx + delta))
+        guard target != idx else { return }
+        let item = ordered.remove(at: idx)
+        ordered.insert(item, at: target)
+        installedModels = ordered.enumerated().map { i, m in
+            var copy = m
+            copy.sortIndex = i
+            return copy
+        }
+        modelSortOrder = .custom
+        store.saveModels(installedModels)
+    }
+
+    func renameModel(_ id: UUID, to newName: String) {
+        let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        for idx in installedModels.indices where installedModels[idx].id == id {
+            installedModels[idx].name = clean
+        }
+        store.saveModels(installedModels)
+        showNotice("Renamed model to \(clean)")
+    }
+
+    private func reindexCustomOrder() {
+        installedModels.sort {
+            if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+            return $0.sortIndex < $1.sortIndex
+        }
+        for idx in installedModels.indices {
+            installedModels[idx].sortIndex = idx
+        }
+        modelSortOrder = .custom
+        store.saveModels(installedModels)
     }
 
     init() {

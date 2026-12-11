@@ -84,10 +84,40 @@ struct WorkbenchView: View {
                 .padding(.vertical, 10)
                 .background(.ultraThinMaterial)
 
-                // Quick parameters bar
+                // Quick parameters + Model Switcher bar
                 HStack(spacing: 8) {
+                    Menu {
+                        if viewModel.installedModels.isEmpty {
+                            Button("No models installed — Open Models") { onOpenModels() }
+                        } else {
+                            ForEach(viewModel.arrangedInstalledModels) { model in
+                                let compat = viewModel.compatibility(for: model.sizeBytes)
+                                Button {
+                                    viewModel.loadModel(model)
+                                } label: {
+                                    Text("\(model.isPinned ? "★ " : "")\(model.name) • \(compat.availability.rawValue)")
+                                }
+                            }
+                            Divider()
+                            if case .ready = viewModel.engineState {
+                                Button("Unload Model", role: .destructive) { viewModel.unloadModel() }
+                            }
+                            Button("Manage & Arrange Models...") { onOpenModels() }
+                        }
+                    } label: {
+                        let activeTitle: String = {
+                            switch viewModel.engineState {
+                            case let .ready(m, _), let .generating(m, _): return m.name
+                            case let .loading(m): return "Loading \(m.name)..."
+                            default: return "Select Model"
+                            }
+                        }()
+                        Label(activeTitle, systemImage: "cpu")
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                    }
+
                     ParamChip(text: String(format: "T=%.2f", session.settings.temperature))
-                    ParamChip(text: String(format: "P=%.2f", session.settings.topP))
                     ParamChip(text: "CTX=\(session.settings.contextLength / 1024)K")
                     if session.settings.structuredOutputMode != .none {
                         ParamChip(text: session.settings.structuredOutputMode.rawValue)

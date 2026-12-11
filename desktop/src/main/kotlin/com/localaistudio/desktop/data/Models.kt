@@ -133,7 +133,9 @@ data class LocalModel(
     val source: ModelSource,
     val repoId: String? = null,
     val quantization: String? = null,
-    val addedAtMs: Long = System.currentTimeMillis()
+    val addedAtMs: Long = System.currentTimeMillis(),
+    val isPinned: Boolean = false,
+    val sortIndex: Int = 0
 )
 
 @Serializable
@@ -147,6 +149,33 @@ data class NativeModelInfo(
     val llamaVersion: String = ""
 )
 
+enum class RamFit { COMFORTABLE, TIGHT, TOO_LARGE }
+
+enum class ModelAvailability(val label: String, val rank: Int) {
+    RECOMMENDED("Ready to Run", 0),
+    TIGHT("Tight RAM", 1),
+    INSUFFICIENT_STORAGE("Low Disk", 2),
+    INSUFFICIENT_RAM("Exceeds RAM", 3)
+}
+
+enum class ModelSortOrder(val label: String) {
+    CUSTOM("My Order"),
+    BEST_FIT("Best for Device"),
+    SMALLEST("Smallest"),
+    LARGEST("Largest"),
+    NAME("Name A–Z")
+}
+
+data class ModelCompatibility(
+    val availability: ModelAvailability,
+    val estimatedRamBytes: Long,
+    val speedTier: String,
+    val detail: String
+) {
+    val isRunnable: Boolean
+        get() = availability == ModelAvailability.RECOMMENDED || availability == ModelAvailability.TIGHT
+}
+
 data class HostSpecs(
     val osName: String,
     val arch: String,
@@ -155,17 +184,68 @@ data class HostSpecs(
     val cpuCores: Int,
     val freeStorageBytes: Long
 ) {
+    fun effectiveRamBytes(overrideGb: Int?): Long =
+        overrideGb?.let { it.toLong() * 1024L * 1024L * 1024L } ?: totalRamBytes
+
+    fun evaluateCompatibility(
+        modelBytes: Long,
+        contextLength: Int = 4096,
+        alreadyInstalled: Boolean = true,
+        ramOverrideGb: Int? = null
+    ): ModelCompatibility {
+        val targetRam = effectiveRamBytes(ramOverrideGb)
+        // Estimate weights + runtime overhead (~1.20x) + KV cache scaling with context
+        val kvEstimate = (contextLength.toLong() * 96L * 1024L)
+        val estimatedRam = (modelBytes * 1.20).toLong() + kvEstimate
+        val speedTier = when {
+            modelBytes <= 1_500_000_000L -> "Very Fast"
+            modelBytes <= 3_200_000_000L -> "Fast"
+            modelBytes <= 6_500_000_000L -> "Balanced"
+            else -> "Heavy"
+        }
+
+        if (!alreadyInstalled && ramOverrideGb == null && freeStorageBytes > 0L && modelBytes > (freeStorageBytes * 0.90).toLong()) {
+            return ModelCompatibility(
+                availability = ModelAvailability.INSUFFICIENT_STORAGE,
+                estimatedRamBytes = estimatedRam,
+                speedTier = speedTier,
+                detail = "Needs ${formatBytes(modelBytes)} disk • Only ${formatBytes(freeStorageBytes)} free"
+            )
+        }
+
+        val availability = when {
+            estimatedRam <= (targetRam * 0.58).toLong() -> ModelAvailability.RECOMMENDED
+            estimatedRam <= (targetRam * 0.80).toLong() -> ModelAvailability.TIGHT
+            else -> ModelAvailability.INSUFFICIENT_RAM
+        }
+
+        val detail = when (availability) {
+            ModelAvailability.RECOMMENDED ->
+                "Est. ${formatBytes(estimatedRam)} RAM • $speedTier on ${formatBytes(targetRam)}"
+            ModelAvailability.TIGHT ->
+                "Est. ${formatBytes(estimatedRam)} RAM • Close heavy apps or lower ctx"
+            ModelAvailability.INSUFFICIENT_RAM ->
+                "Est. ${formatBytes(estimatedRam)} RAM • Exceeds ${formatBytes(targetRam)} limit"
+            ModelAvailability.INSUFFICIENT_STORAGE ->
+                "Insufficient free disk space"
+        }
+
+        return ModelCompatibility(
+            availability = availability,
+            estimatedRamBytes = estimatedRam,
+            speedTier = speedTier,
+            detail = detail
+        )
+    }
+
     fun estimateFit(modelBytes: Long): RamFit {
-        val estimated = (modelBytes * 1.3).toLong()
-        return when {
-            estimated <= totalRamBytes * 0.55 -> RamFit.COMFORTABLE
-            estimated <= totalRamBytes * 0.78 -> RamFit.TIGHT
+        return when (evaluateCompatibility(modelBytes).availability) {
+            ModelAvailability.RECOMMENDED -> RamFit.COMFORTABLE
+            ModelAvailability.TIGHT -> RamFit.TIGHT
             else -> RamFit.TOO_LARGE
         }
     }
 }
-
-enum class RamFit { COMFORTABLE, TIGHT, TOO_LARGE }
 
 data class HfModelRepo(
     val repoId: String,

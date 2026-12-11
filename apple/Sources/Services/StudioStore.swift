@@ -41,7 +41,11 @@ final class StudioStore {
                 }
             }
         }
-        let sorted = saved.sorted { $0.addedAt > $1.addedAt }
+        let sorted = saved.sorted {
+            if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+            if $0.sortIndex != $1.sortIndex { return $0.sortIndex < $1.sortIndex }
+            return $0.addedAt > $1.addedAt
+        }
         saveModels(sorted)
         return sorted
     }

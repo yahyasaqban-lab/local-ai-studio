@@ -2,8 +2,8 @@ package com.localaistudio.desktop.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -28,20 +29,28 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -98,7 +107,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.localaistudio.desktop.data.BuiltInGrammars
 import com.localaistudio.desktop.data.ChatRole
-import com.localaistudio.desktop.data.RamFit
+import com.localaistudio.desktop.data.LocalModel
+import com.localaistudio.desktop.data.ModelAvailability
+import com.localaistudio.desktop.data.ModelCompatibility
+import com.localaistudio.desktop.data.ModelSortOrder
 import com.localaistudio.desktop.data.RunSettings
 import com.localaistudio.desktop.data.SessionExporter
 import com.localaistudio.desktop.data.StructuredOutputMode
@@ -115,6 +127,15 @@ private val DesktopSystemPresets = listOf(
     "Code Expert" to "You are a senior software engineer. Provide clean, idiomatic code with brief explanations.",
     "JSON Strict" to "Return ONLY valid JSON matching the requested schema.",
     "Architect" to "Think systematically and present clear architectural trade-offs."
+)
+
+private val RamProfileOptions: List<Pair<String, Int?>> = listOf(
+    "Auto (This Device)" to null,
+    "4 GB" to 4,
+    "8 GB" to 8,
+    "16 GB" to 16,
+    "32 GB" to 32,
+    "64 GB" to 64
 )
 
 @Composable
@@ -137,7 +158,6 @@ fun DesktopStudioApp(controller: DesktopController) {
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            // Left Sidebar: Branding + Navigation + Prompt Library
             LeftSidebar(
                 uiState = uiState,
                 engineState = engineState,
@@ -149,7 +169,6 @@ fun DesktopStudioApp(controller: DesktopController) {
 
             VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            // Center Canvas: Workbench or Models Manager
             Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                 when (uiState.section) {
                     DesktopSection.WORKBENCH -> DesktopWorkbenchPane(
@@ -161,6 +180,8 @@ fun DesktopStudioApp(controller: DesktopController) {
                         onRegenerate = controller::regenerateLast,
                         onClear = controller::clearActiveSession,
                         onOpenModels = { controller.selectSection(DesktopSection.MODELS) },
+                        onSwitchModel = controller::loadModel,
+                        onUnloadModel = controller::unloadModel,
                         onExportMarkdown = {
                             uiState.activeSession?.let {
                                 clipboard.setText(AnnotatedString(SessionExporter.toMarkdown(it)))
@@ -182,7 +203,6 @@ fun DesktopStudioApp(controller: DesktopController) {
                 }
             }
 
-            // Right Inspector Panel (Google AI Studio Run Settings)
             if (uiState.section == DesktopSection.WORKBENCH && uiState.activeSession != null) {
                 VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 RightRunSettingsPanel(
@@ -317,6 +337,8 @@ private fun DesktopWorkbenchPane(
     onRegenerate: () -> Unit,
     onClear: () -> Unit,
     onOpenModels: () -> Unit,
+    onSwitchModel: (LocalModel) -> Unit,
+    onUnloadModel: () -> Unit,
     onExportMarkdown: () -> Unit,
     onExportJson: () -> Unit
 ) {
@@ -326,9 +348,16 @@ private fun DesktopWorkbenchPane(
     var composer by remember { mutableStateOf("") }
     var systemOpen by remember { mutableStateOf(true) }
     var exportMenuOpen by remember { mutableStateOf(false) }
+    var modelMenuOpen by remember { mutableStateOf(false) }
 
     val isReady = engineState is EngineState.Ready
     val isGenerating = engineState is EngineState.Generating
+    val loadedModel = when (engineState) {
+        is EngineState.Ready -> engineState.model
+        is EngineState.Generating -> engineState.model
+        is EngineState.Loading -> engineState.model
+        else -> null
+    }
 
     LaunchedEffect(session.messages.size, uiState.streamingBuffer.length) {
         val count = session.messages.size + if (isGenerating) 1 else 0
@@ -336,14 +365,93 @@ private fun DesktopWorkbenchPane(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Top workbench bar
+        // Top workbench bar with Quick Model Switcher
         Surface(color = MaterialTheme.colorScheme.surface) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(session.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        session.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+
+                    // Quick Model Switcher Dropdown ("Change model" directly in Workbench)
+                    Box {
+                        OutlinedButton(
+                            onClick = { modelMenuOpen = true },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Icon(Icons.Rounded.Memory, null, modifier = Modifier.size(15.dp), tint = if (isReady) StudioTeal else StudioBlue)
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = when (engineState) {
+                                    is EngineState.Loading -> "Loading ${engineState.model.name}..."
+                                    is EngineState.Ready -> engineState.model.name
+                                    is EngineState.Generating -> engineState.model.name
+                                    else -> "Select / Change Model"
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Icon(Icons.Rounded.ArrowDropDown, null, modifier = Modifier.size(18.dp))
+                        }
+
+                        DropdownMenu(expanded = modelMenuOpen, onDismissRequest = { modelMenuOpen = false }) {
+                            if (uiState.installedModels.isEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("No installed models — open Models Library") },
+                                    onClick = { modelMenuOpen = false; onOpenModels() }
+                                )
+                            } else {
+                                uiState.arrangedInstalledModels.forEach { m ->
+                                    val compat = uiState.compatibilityFor(m.sizeBytes, alreadyInstalled = true)
+                                    val active = loadedModel?.id == m.id
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    if (active) Icon(Icons.Rounded.CheckCircle, null, tint = StudioTeal, modifier = Modifier.size(14.dp))
+                                                    if (m.isPinned) Icon(Icons.Rounded.Star, null, tint = StudioAmber, modifier = Modifier.size(13.dp))
+                                                    Text(m.name, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal)
+                                                }
+                                                Text(
+                                                    "${formatBytes(m.sizeBytes)} • ${compat.availability.label} • ${compat.speedTier}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        },
+                                        onClick = {
+                                            modelMenuOpen = false
+                                            if (!active) onSwitchModel(m)
+                                        }
+                                    )
+                                }
+                                HorizontalDivider()
+                                if (loadedModel != null) {
+                                    DropdownMenuItem(
+                                        text = { Text("Unload Current Model") },
+                                        onClick = { modelMenuOpen = false; onUnloadModel() }
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text("Manage & Arrange Models...") },
+                                    onClick = { modelMenuOpen = false; onOpenModels() }
+                                )
+                            }
+                        }
+                    }
+                }
+
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = onClear) { Text("Clear") }
                     Box {
@@ -707,17 +815,20 @@ private fun DesktopModelsPane(
     var subTab by remember { mutableIntStateOf(0) }
     var showTokenDialog by remember { mutableStateOf(false) }
     var tokenDraft by remember(uiState.hfToken) { mutableStateOf(uiState.hfToken) }
+    var renamingModel by remember { mutableStateOf<LocalModel?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // Header + Import / Token buttons
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column {
-                Text("Model Library", style = MaterialTheme.typography.titleLarge)
+                Text("Model Library & Device Availability", style = MaterialTheme.typography.titleLarge)
                 Text(
-                    "${uiState.hostSpecs.osName} (${uiState.hostSpecs.arch}) • RAM: ${formatBytes(uiState.hostSpecs.totalRamBytes)} • Free Disk: ${formatBytes(uiState.hostSpecs.freeStorageBytes)}",
+                    "${uiState.hostSpecs.osName} (${uiState.hostSpecs.arch}) • RAM: ${formatBytes(uiState.hostSpecs.totalRamBytes)} • ${uiState.hostSpecs.cpuCores} cores • Free Disk: ${formatBytes(uiState.hostSpecs.freeStorageBytes)}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -745,6 +856,50 @@ private fun DesktopModelsPane(
             }
         }
 
+        // Device Specs Profile + Arrange / Sort / Filter Controls
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, StudioOutline)
+        ) {
+            Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("DEVICE RAM:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    RamProfileOptions.forEach { (label, gb) ->
+                        FilterChip(
+                            selected = uiState.ramProfileOverrideGb == gb,
+                            onClick = { controller.setRamProfileOverride(gb) },
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("ARRANGE BY:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    ModelSortOrder.entries.forEach { order ->
+                        FilterChip(
+                            selected = uiState.modelSortOrder == order,
+                            onClick = { controller.setModelSortOrder(order) },
+                            label = { Text(order.label, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    FilterChip(
+                        selected = uiState.runnableOnly,
+                        onClick = controller::toggleRunnableOnly,
+                        label = { Text("Runnable Only", style = MaterialTheme.typography.labelSmall) }
+                    )
+                }
+            }
+        }
+
         if (uiState.activeDownloads.isNotEmpty()) {
             uiState.activeDownloads.values.forEach { task ->
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
@@ -764,39 +919,107 @@ private fun DesktopModelsPane(
         }
 
         TabRow(selectedTabIndex = subTab) {
-            Tab(selected = subTab == 0, onClick = { subTab = 0 }, text = { Text("Installed (${uiState.installedModels.size})") })
-            Tab(selected = subTab == 1, onClick = { subTab = 1 }, text = { Text("Featured") })
+            Tab(selected = subTab == 0, onClick = { subTab = 0 }, text = { Text("Installed (${uiState.arrangedInstalledModels.size})") })
+            Tab(selected = subTab == 1, onClick = { subTab = 1 }, text = { Text("Featured (${uiState.arrangedCuratedModels.size})") })
             Tab(selected = subTab == 2, onClick = { subTab = 2 }, text = { Text("Hugging Face Search") })
         }
 
         when (subTab) {
-            0 -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
-                items(uiState.installedModels, key = { it.id }) { model ->
-                    val isLoaded = (engineState as? EngineState.Ready)?.model?.id == model.id ||
-                        (engineState as? EngineState.Generating)?.model?.id == model.id
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), border = BorderStroke(1.dp, if (isLoaded) StudioTeal else StudioOutline)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(model.name, style = MaterialTheme.typography.titleMedium)
-                                Text("${formatBytes(model.sizeBytes)} • ${model.quantization ?: "GGUF"} • ${model.filePath}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                RamBadge(uiState.hostSpecs.estimateFit(model.sizeBytes))
-                                if (isLoaded) {
-                                    OutlinedButton(onClick = controller::unloadModel) { Text("Unload") }
-                                } else {
-                                    Button(onClick = { controller.loadModel(model) }) {
-                                        Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Load")
+            0 -> {
+                val models = uiState.arrangedInstalledModels
+                if (models.isEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            if (uiState.installedModels.isEmpty()) "No local models yet. Download from Featured / Hugging Face or import a .gguf file."
+                            else "No installed models match the current 'Runnable Only' filter.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
+                        itemsIndexed(models, key = { _, m -> m.id }) { index, model ->
+                            val isLoaded = (engineState as? EngineState.Ready)?.model?.id == model.id ||
+                                (engineState as? EngineState.Generating)?.model?.id == model.id
+                            val compat = uiState.compatibilityFor(model.sizeBytes, alreadyInstalled = true)
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                                border = BorderStroke(1.dp, if (isLoaded) StudioTeal else StudioOutline)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            if (model.isPinned) {
+                                                Icon(Icons.Rounded.Star, null, tint = StudioAmber, modifier = Modifier.size(16.dp))
+                                            }
+                                            Text(model.name, style = MaterialTheme.typography.titleMedium)
+                                            AvailabilityBadge(compat)
+                                        }
+                                        Text(
+                                            compat.detail,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = availabilityColor(compat.availability)
+                                        )
+                                        Text(
+                                            "${formatBytes(model.sizeBytes)} • ${model.quantization ?: "GGUF"} • ${model.fileName}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
-                                }
-                                IconButton(onClick = { controller.deleteModel(model) }) {
-                                    Icon(Icons.Rounded.DeleteOutline, "Remove", tint = MaterialTheme.colorScheme.error)
+
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        // Pin / Arrange Up / Down / Rename controls
+                                        IconButton(onClick = { controller.togglePinModel(model.id) }, modifier = Modifier.size(32.dp)) {
+                                            Icon(
+                                                if (model.isPinned) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                                "Pin model",
+                                                tint = if (model.isPinned) StudioAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { controller.moveModel(model.id, -1) },
+                                            enabled = index > 0,
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.ArrowUpward, "Move up", modifier = Modifier.size(16.dp))
+                                        }
+                                        IconButton(
+                                            onClick = { controller.moveModel(model.id, +1) },
+                                            enabled = index < models.lastIndex,
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.ArrowDownward, "Move down", modifier = Modifier.size(16.dp))
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                renamingModel = model
+                                                renameDraft = model.name
+                                            },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.Edit, "Rename", modifier = Modifier.size(16.dp))
+                                        }
+
+                                        Spacer(Modifier.width(4.dp))
+                                        if (isLoaded) {
+                                            OutlinedButton(onClick = controller::unloadModel) { Text("Unload") }
+                                        } else {
+                                            Button(onClick = { controller.loadModel(model) }) {
+                                                Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Load")
+                                            }
+                                        }
+                                        IconButton(onClick = { controller.deleteModel(model) }) {
+                                            Icon(Icons.Rounded.DeleteOutline, "Remove", tint = MaterialTheme.colorScheme.error)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -804,7 +1027,8 @@ private fun DesktopModelsPane(
                 }
             }
             1 -> LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxSize()) {
-                items(uiState.curatedModels, key = { it.repoId + it.fileName }) { item ->
+                items(uiState.arrangedCuratedModels, key = { it.repoId + it.fileName }) { item ->
+                    val compat = uiState.compatibilityFor(item.approxSizeBytes, alreadyInstalled = false)
                     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), border = BorderStroke(1.dp, StudioOutline)) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -812,17 +1036,18 @@ private fun DesktopModelsPane(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(item.displayName, style = MaterialTheme.typography.titleMedium)
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(item.displayName, style = MaterialTheme.typography.titleMedium)
+                                    AvailabilityBadge(compat)
+                                }
+                                Text(compat.detail, style = MaterialTheme.typography.labelSmall, color = availabilityColor(compat.availability))
                                 Text(item.summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Text("${item.repoId} • ${item.approxSizeLabel} • ${item.quantization}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                RamBadge(uiState.hostSpecs.estimateFit(item.approxSizeBytes))
-                                Button(onClick = { controller.downloadCurated(item) }) {
-                                    Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Download")
-                                }
+                            Button(onClick = { controller.downloadCurated(item) }) {
+                                Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Download")
                             }
                         }
                     }
@@ -838,21 +1063,23 @@ private fun DesktopModelsPane(
                         CircularProgressIndicator()
                     } else {
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(uiState.selectedRepoFiles, key = { it.fileName }) { file ->
+                            items(uiState.arrangedRepoFiles, key = { it.fileName }) { file ->
+                                val compat = uiState.compatibilityFor(file.sizeBytes, alreadyInstalled = false)
                                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), border = BorderStroke(1.dp, StudioOutline)) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth().padding(12.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(file.fileName, style = MaterialTheme.typography.titleSmall)
+                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Text(file.fileName, style = MaterialTheme.typography.titleSmall)
+                                                AvailabilityBadge(compat)
+                                            }
+                                            Text(compat.detail, style = MaterialTheme.typography.labelSmall, color = availabilityColor(compat.availability))
                                             Text("${formatBytes(file.sizeBytes)} • ${file.quantization ?: "GGUF"}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
-                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                            RamBadge(uiState.hostSpecs.estimateFit(file.sizeBytes))
-                                            Button(onClick = { controller.downloadHfFile(file) }) { Text("Download") }
-                                        }
+                                        Button(onClick = { controller.downloadHfFile(file) }) { Text("Download") }
                                     }
                                 }
                             }
@@ -914,20 +1141,55 @@ private fun DesktopModelsPane(
             }
         )
     }
+
+    if (renamingModel != null) {
+        AlertDialog(
+            onDismissRequest = { renamingModel = null },
+            title = { Text("Rename Model") },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { renameDraft = it },
+                    singleLine = true,
+                    label = { Text("Display Name") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        renamingModel?.let { controller.renameModel(it.id, renameDraft) }
+                        renamingModel = null
+                    },
+                    enabled = renameDraft.isNotBlank()
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingModel = null }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+private fun availabilityColor(availability: ModelAvailability) = when (availability) {
+    ModelAvailability.RECOMMENDED -> StudioTeal
+    ModelAvailability.TIGHT -> StudioAmber
+    ModelAvailability.INSUFFICIENT_STORAGE, ModelAvailability.INSUFFICIENT_RAM -> StudioCoral
 }
 
 @Composable
-private fun RamBadge(fit: RamFit) {
-    val (label, color) = when (fit) {
-        RamFit.COMFORTABLE -> "Fits RAM" to StudioTeal
-        RamFit.TIGHT -> "Tight RAM" to StudioAmber
-        RamFit.TOO_LARGE -> "May OOM" to StudioCoral
-    }
+private fun AvailabilityBadge(compat: ModelCompatibility) {
+    val color = availabilityColor(compat.availability)
     Surface(
         shape = RoundedCornerShape(6.dp),
         color = color.copy(alpha = 0.16f),
         border = BorderStroke(1.dp, color.copy(alpha = 0.45f))
     ) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = color, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+        Text(
+            text = compat.availability.label,
+            style = MaterialTheme.typography.labelSmall,
+            color = color,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+        )
     }
 }

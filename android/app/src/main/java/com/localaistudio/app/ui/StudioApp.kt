@@ -1,5 +1,6 @@
 package com.localaistudio.app.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,11 +16,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -55,11 +59,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.localaistudio.app.data.SessionExporter
+import com.localaistudio.app.data.formatBytes
 import com.localaistudio.app.engine.EngineState
+import com.localaistudio.app.ui.theme.StudioAmber
+import com.localaistudio.app.ui.theme.StudioTeal
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -74,6 +82,7 @@ fun StudioApp(viewModel: StudioViewModel) {
     val scope = rememberCoroutineScope()
     var showRunSettings by remember { mutableStateOf(false) }
     var showExportMenu by remember { mutableStateOf(false) }
+    var showModelSwitcher by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         viewModel.snackbarMessages.collect { msg ->
@@ -184,34 +193,117 @@ fun StudioApp(viewModel: StudioViewModel) {
                         }
                     },
                     title = {
-                        Column {
-                            Text(
-                                text = when (uiState.activeTab) {
-                                    StudioTab.WORKBENCH -> uiState.activeSession?.title ?: "Workbench"
-                                    StudioTab.MODELS -> "Model Library"
-                                },
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            val subtitle = when (val st = engineState) {
-                                is EngineState.Idle -> "No model loaded"
-                                is EngineState.Loading -> "Loading ${st.model.name}..."
-                                is EngineState.Ready -> "Active: ${st.model.name}"
-                                is EngineState.Generating -> "Generating • ${st.model.name}"
-                                is EngineState.Error -> "Engine error"
+                        Box {
+                            Column(
+                                modifier = Modifier.clickable(enabled = uiState.activeTab == StudioTab.WORKBENCH) {
+                                    showModelSwitcher = true
+                                }
+                            ) {
+                                Text(
+                                    text = when (uiState.activeTab) {
+                                        StudioTab.WORKBENCH -> uiState.activeSession?.title ?: "Workbench"
+                                        StudioTab.MODELS -> "Model Library"
+                                    },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val subtitle = when (val st = engineState) {
+                                    is EngineState.Idle -> "Tap to select model"
+                                    is EngineState.Loading -> "Loading ${st.model.name}..."
+                                    is EngineState.Ready -> "Active: ${st.model.name}"
+                                    is EngineState.Generating -> "Generating • ${st.model.name}"
+                                    is EngineState.Error -> "Engine error"
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = subtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = when (engineState) {
+                                            is EngineState.Ready, is EngineState.Generating -> MaterialTheme.colorScheme.secondary
+                                            is EngineState.Error -> MaterialTheme.colorScheme.error
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (uiState.activeTab == StudioTab.WORKBENCH) {
+                                        Icon(
+                                            Icons.Rounded.ArrowDropDown,
+                                            contentDescription = "Change model",
+                                            modifier = Modifier.size(16.dp),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
                             }
-                            Text(
-                                text = subtitle,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = when (engineState) {
-                                    is EngineState.Ready, is EngineState.Generating -> MaterialTheme.colorScheme.secondary
-                                    is EngineState.Error -> MaterialTheme.colorScheme.error
-                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+
+                            val loadedId = when (val st = engineState) {
+                                is EngineState.Ready -> st.model.id
+                                is EngineState.Generating -> st.model.id
+                                is EngineState.Loading -> st.model.id
+                                else -> null
+                            }
+
+                            DropdownMenu(
+                                expanded = showModelSwitcher,
+                                onDismissRequest = { showModelSwitcher = false }
+                            ) {
+                                if (uiState.installedModels.isEmpty()) {
+                                    DropdownMenuItem(
+                                        text = { Text("No models installed — open Models") },
+                                        onClick = {
+                                            showModelSwitcher = false
+                                            viewModel.selectTab(StudioTab.MODELS)
+                                        }
+                                    )
+                                } else {
+                                    uiState.arrangedInstalledModels.forEach { model ->
+                                        val active = model.id == loadedId
+                                        val compat = uiState.compatibilityFor(model.sizeBytes, true)
+                                        DropdownMenuItem(
+                                            text = {
+                                                Column {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                    ) {
+                                                        if (active) Icon(Icons.Rounded.CheckCircle, null, tint = StudioTeal, modifier = Modifier.size(14.dp))
+                                                        if (model.isPinned) Icon(Icons.Rounded.Star, null, tint = StudioAmber, modifier = Modifier.size(13.dp))
+                                                        Text(model.name, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal)
+                                                    }
+                                                    Text(
+                                                        "${formatBytes(model.sizeBytes)} • ${compat.availability.label}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            },
+                                            onClick = {
+                                                showModelSwitcher = false
+                                                if (!active) viewModel.loadModel(model)
+                                            }
+                                        )
+                                    }
+                                    HorizontalDivider()
+                                    if (loadedId != null) {
+                                        DropdownMenuItem(
+                                            text = { Text("Unload Current Model") },
+                                            onClick = {
+                                                showModelSwitcher = false
+                                                viewModel.unloadModel()
+                                            }
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text("Manage & Arrange Models...") },
+                                        onClick = {
+                                            showModelSwitcher = false
+                                            viewModel.selectTab(StudioTab.MODELS)
+                                        }
+                                    )
+                                }
+                            }
                         }
                     },
                     actions = {
@@ -314,7 +406,13 @@ fun StudioApp(viewModel: StudioViewModel) {
                         onClearSelectedRepo = viewModel::clearSelectedRepo,
                         onDownloadHfFile = viewModel::downloadHfFile,
                         onCancelDownload = viewModel::cancelDownload,
-                        onSaveHfToken = viewModel::saveHuggingFaceToken
+                        onSaveHfToken = viewModel::saveHuggingFaceToken,
+                        onSetSortOrder = viewModel::setModelSortOrder,
+                        onToggleRunnableOnly = viewModel::toggleRunnableOnly,
+                        onSetRamOverride = viewModel::setRamProfileOverride,
+                        onTogglePin = viewModel::togglePinModel,
+                        onMoveModel = viewModel::moveModel,
+                        onRenameModel = viewModel::renameModel
                     )
                 }
             }

@@ -8,17 +8,33 @@ struct ModelsLibraryView: View {
     @State private var showFileImporter = false
     @State private var showTokenSheet = false
     @State private var tokenDraft = ""
+    @State private var renamingModel: LocalModel?
+    @State private var renameDraft = ""
+
+    private let ramProfiles: [(String, Int?)] = [
+        ("This Device", nil),
+        ("4 GB", 4),
+        ("6 GB", 6),
+        ("8 GB", 8),
+        ("16 GB", 16),
+        ("32 GB", 32)
+    ]
 
     var body: some View {
         VStack(spacing: 0) {
-            // Device telemetry + Quick import bar
+            // Device telemetry, RAM profile, Sort/Filter & Quick Import bar
             VStack(spacing: 8) {
                 HStack {
                     Text("RAM: \(formatByteCount(Int64(viewModel.deviceSpecs.totalRamBytes))) • \(viewModel.deviceSpecs.cpuCores) cores")
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                     Spacer()
+                    Toggle("Runnable Only", isOn: $viewModel.runnableOnly)
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .fixedSize()
                 }
+
                 HStack(spacing: 8) {
                     Button {
                         showFileImporter = true
@@ -35,6 +51,30 @@ struct ModelsLibraryView: View {
                         Label(viewModel.hfToken.isEmpty ? "HF Token" : "Token Set", systemImage: "key")
                     }
                     .buttonStyle(.bordered)
+                }
+
+                HStack(spacing: 8) {
+                    Menu {
+                        ForEach(ramProfiles, id: \.0) { label, gb in
+                            Button(label) { viewModel.ramProfileOverrideGb = gb }
+                        }
+                    } label: {
+                        let currentLabel = ramProfiles.first { $0.1 == viewModel.ramProfileOverrideGb }?.0 ?? "This Device"
+                        Label("RAM: \(currentLabel)", systemImage: "memorychip")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Menu {
+                        ForEach(ModelSortOrder.allCases) { order in
+                            Button(order.rawValue) { viewModel.modelSortOrder = order }
+                        }
+                    } label: {
+                        Label("Arrange: \(viewModel.modelSortOrder.rawValue)", systemImage: "arrow.up.arrow.down")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    Spacer()
                 }
 
                 if !viewModel.activeDownloads.isEmpty {
@@ -62,8 +102,8 @@ struct ModelsLibraryView: View {
                 }
 
                 Picker("Section", selection: $selectedSegment) {
-                    Text("Installed (\(viewModel.installedModels.count))").tag(0)
-                    Text("Featured").tag(1)
+                    Text("Installed (\(viewModel.arrangedInstalledModels.count))").tag(0)
+                    Text("Featured (\(viewModel.arrangedCuratedModels.count))").tag(1)
                     Text("Hugging Face").tag(2)
                 }
                 .pickerStyle(.segmented)
@@ -113,43 +153,98 @@ struct ModelsLibraryView: View {
             }
             .presentationDetents([.medium])
         }
+        .sheet(item: $renamingModel) { model in
+            NavigationStack {
+                Form {
+                    TextField("Display Name", text: $renameDraft)
+                }
+                .navigationTitle("Rename Model")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { renamingModel = nil }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Save") {
+                            viewModel.renameModel(model.id, to: renameDraft)
+                            renamingModel = nil
+                        }
+                        .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+        }
     }
 
     private var installedList: some View {
-        List {
-            if viewModel.installedModels.isEmpty {
+        let models = viewModel.arrangedInstalledModels
+        return List {
+            if models.isEmpty {
                 ContentUnavailableView(
-                    "No Local GGUF Models",
+                    viewModel.installedModels.isEmpty ? "No Local GGUF Models" : "No Models Match Filter",
                     systemImage: "cpu",
-                    description: Text("Import a .gguf file or download one from Featured / Hugging Face.")
+                    description: Text(viewModel.installedModels.isEmpty
+                        ? "Import a .gguf file or download one from Featured / Hugging Face."
+                        : "Turn off 'Runnable Only' or pick a larger RAM profile.")
                 )
             } else {
-                ForEach(viewModel.installedModels) { model in
+                ForEach(Array(models.enumerated()), id: \.element.id) { index, model in
                     let isLoaded: Bool = {
                         if case let .ready(m, _) = viewModel.engineState, m.id == model.id { return true }
                         if case let .generating(m, _) = viewModel.engineState, m.id == model.id { return true }
                         return false
                     }()
-                    VStack(alignment: .leading, spacing: 8) {
+                    let compat = viewModel.compatibility(for: model.sizeBytes)
+
+                    VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 4) {
+                                if model.isPinned {
+                                    Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
+                                }
                                 Text(model.name).font(.headline)
-                                Text("\(formatByteCount(model.sizeBytes)) • \(model.quantization ?? "GGUF")")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            RamFitBadge(fit: viewModel.deviceSpecs.estimateFit(modelBytes: model.sizeBytes))
+                            AvailabilityBadgeView(compat: compat)
                         }
-                        HStack {
+                        Text(compat.detail)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(availabilityTint(compat.availability))
+                        Text("\(formatByteCount(model.sizeBytes)) • \(model.quantization ?? "GGUF") • \(compat.speedTier)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 10) {
                             if isLoaded {
                                 Button("Unload") { viewModel.unloadModel() }
                                     .buttonStyle(.bordered)
                             } else {
-                                Button("Load into Workbench") { viewModel.loadModel(model) }
+                                Button("Load") { viewModel.loadModel(model) }
                                     .buttonStyle(.borderedProminent)
                             }
                             Spacer()
+                            Button { viewModel.togglePinModel(model.id) } label: {
+                                Image(systemName: model.isPinned ? "star.fill" : "star")
+                                    .foregroundStyle(model.isPinned ? .yellow : .secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            Button { viewModel.moveModel(model.id, delta: -1) } label: {
+                                Image(systemName: "arrow.up")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(index == 0)
+                            Button { viewModel.moveModel(model.id, delta: 1) } label: {
+                                Image(systemName: "arrow.down")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(index == models.count - 1)
+                            Button {
+                                renameDraft = model.name
+                                renamingModel = model
+                            } label: {
+                                Image(systemName: "pencil")
+                            }
+                            .buttonStyle(.borderless)
                             Button(role: .destructive) {
                                 viewModel.deleteModel(model)
                             } label: {
@@ -165,14 +260,18 @@ struct ModelsLibraryView: View {
     }
 
     private var featuredList: some View {
-        List(viewModel.curatedModels) { item in
+        List(viewModel.arrangedCuratedModels) { item in
             let installed = viewModel.installedModels.contains { $0.fileName == item.fileName }
+            let compat = viewModel.compatibility(for: item.approxSizeBytes)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text(item.displayName).font(.headline)
                     Spacer()
-                    RamFitBadge(fit: viewModel.deviceSpecs.estimateFit(modelBytes: item.approxSizeBytes))
+                    AvailabilityBadgeView(compat: compat)
                 }
+                Text(compat.detail)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(availabilityTint(compat.availability))
                 Text(item.summary).font(.subheadline).foregroundStyle(.secondary)
                 Text("\(item.repoId) • \(item.approxSizeLabel) • \(item.quantization)")
                     .font(.caption2.monospaced())
@@ -210,16 +309,20 @@ struct ModelsLibraryView: View {
                     ProgressView("Loading .gguf files...").padding(24)
                     Spacer()
                 } else {
-                    List(viewModel.selectedRepoFiles) { file in
+                    List(viewModel.arrangedRepoFiles) { file in
+                        let compat = viewModel.compatibility(for: file.sizeBytes)
                         HStack {
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 Text(file.fileName).font(.subheadline.bold())
+                                Text(compat.detail)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(availabilityTint(compat.availability))
                                 HStack(spacing: 6) {
                                     Text(formatByteCount(file.sizeBytes)).font(.caption.monospaced()).foregroundStyle(.secondary)
                                     if let q = file.quantization {
                                         Text(q).font(.caption.monospaced()).foregroundStyle(.blue)
                                     }
-                                    RamFitBadge(fit: viewModel.deviceSpecs.estimateFit(modelBytes: file.sizeBytes))
+                                    AvailabilityBadgeView(compat: compat)
                                 }
                             }
                             Spacer()
@@ -264,18 +367,20 @@ struct ModelsLibraryView: View {
     }
 }
 
-private struct RamFitBadge: View {
-    let fit: RamFit
+private func availabilityTint(_ availability: ModelAvailability) -> Color {
+    switch availability {
+    case .recommended: return .mint
+    case .tight: return .orange
+    case .insufficientRam: return .red
+    }
+}
+
+private struct AvailabilityBadgeView: View {
+    let compat: ModelCompatibility
 
     var body: some View {
-        let (label, color): (String, Color) = {
-            switch fit {
-            case .comfortable: return ("Fits RAM", .mint)
-            case .tight: return ("Tight RAM", .orange)
-            case .tooLarge: return ("May OOM", .red)
-            }
-        }()
-        Text(label)
+        let color = availabilityTint(compat.availability)
+        Text(compat.availability.rawValue)
             .font(.caption2.monospaced())
             .foregroundStyle(color)
             .padding(.horizontal, 6)

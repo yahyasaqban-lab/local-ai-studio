@@ -12,6 +12,8 @@ import com.localaistudio.desktop.data.HfModelRepo
 import com.localaistudio.desktop.data.HostSpecs
 import com.localaistudio.desktop.data.HuggingFaceClient
 import com.localaistudio.desktop.data.LocalModel
+import com.localaistudio.desktop.data.ModelCompatibility
+import com.localaistudio.desktop.data.ModelSortOrder
 import com.localaistudio.desktop.data.RunSettings
 import com.localaistudio.desktop.data.queryHostSpecs
 import com.localaistudio.desktop.engine.EngineState
@@ -50,10 +52,81 @@ data class DesktopUiState(
     val selectedRepoFiles: List<HfGgufFile> = emptyList(),
     val isLoadingRepoFiles: Boolean = false,
     val hfToken: String = "",
-    val streamingBuffer: String = ""
+    val streamingBuffer: String = "",
+    val modelSortOrder: ModelSortOrder = ModelSortOrder.CUSTOM,
+    val runnableOnly: Boolean = false,
+    val ramProfileOverrideGb: Int? = null
 ) {
     val activeSession: ChatSession?
         get() = sessions.firstOrNull { it.id == activeSessionId } ?: sessions.firstOrNull()
+
+    val activeContextLength: Int
+        get() = activeSession?.settings?.contextLength ?: 4096
+
+    fun compatibilityFor(sizeBytes: Long, alreadyInstalled: Boolean): ModelCompatibility =
+        hostSpecs.evaluateCompatibility(
+            modelBytes = sizeBytes,
+            contextLength = activeContextLength,
+            alreadyInstalled = alreadyInstalled,
+            ramOverrideGb = ramProfileOverrideGb
+        )
+
+    val arrangedInstalledModels: List<LocalModel>
+        get() {
+            val filtered = if (runnableOnly) {
+                installedModels.filter { compatibilityFor(it.sizeBytes, alreadyInstalled = true).isRunnable }
+            } else {
+                installedModels
+            }
+            return when (modelSortOrder) {
+                ModelSortOrder.CUSTOM -> filtered.sortedWith(
+                    compareByDescending<LocalModel> { it.isPinned }.thenBy { it.sortIndex }
+                )
+                ModelSortOrder.BEST_FIT -> filtered.sortedWith(
+                    compareBy<LocalModel> { compatibilityFor(it.sizeBytes, true).availability.rank }
+                        .thenByDescending { it.sizeBytes }
+                )
+                ModelSortOrder.SMALLEST -> filtered.sortedBy { it.sizeBytes }
+                ModelSortOrder.LARGEST -> filtered.sortedByDescending { it.sizeBytes }
+                ModelSortOrder.NAME -> filtered.sortedBy { it.name.lowercase() }
+            }
+        }
+
+    val arrangedCuratedModels: List<CuratedModel>
+        get() {
+            val filtered = if (runnableOnly) {
+                curatedModels.filter { compatibilityFor(it.approxSizeBytes, alreadyInstalled = false).isRunnable }
+            } else {
+                curatedModels
+            }
+            return when (modelSortOrder) {
+                ModelSortOrder.CUSTOM, ModelSortOrder.BEST_FIT -> filtered.sortedWith(
+                    compareBy<CuratedModel> { compatibilityFor(it.approxSizeBytes, false).availability.rank }
+                        .thenByDescending { it.approxSizeBytes }
+                )
+                ModelSortOrder.SMALLEST -> filtered.sortedBy { it.approxSizeBytes }
+                ModelSortOrder.LARGEST -> filtered.sortedByDescending { it.approxSizeBytes }
+                ModelSortOrder.NAME -> filtered.sortedBy { it.displayName.lowercase() }
+            }
+        }
+
+    val arrangedRepoFiles: List<HfGgufFile>
+        get() {
+            val filtered = if (runnableOnly) {
+                selectedRepoFiles.filter { compatibilityFor(it.sizeBytes, alreadyInstalled = false).isRunnable }
+            } else {
+                selectedRepoFiles
+            }
+            return when (modelSortOrder) {
+                ModelSortOrder.CUSTOM, ModelSortOrder.BEST_FIT -> filtered.sortedWith(
+                    compareBy<HfGgufFile> { compatibilityFor(it.sizeBytes, false).availability.rank }
+                        .thenByDescending { it.sizeBytes }
+                )
+                ModelSortOrder.SMALLEST -> filtered.sortedBy { it.sizeBytes }
+                ModelSortOrder.LARGEST -> filtered.sortedByDescending { it.sizeBytes }
+                ModelSortOrder.NAME -> filtered.sortedBy { it.fileName.lowercase() }
+            }
+        }
 }
 
 class DesktopController(
@@ -256,6 +329,51 @@ class DesktopController(
             _uiState.update { it.copy(installedModels = updated, hostSpecs = queryHostSpecs(repository.modelsDir)) }
             showNotice("Removed ${model.name}")
         }
+    }
+
+    fun setModelSortOrder(order: ModelSortOrder) {
+        _uiState.update { it.copy(modelSortOrder = order) }
+    }
+
+    fun toggleRunnableOnly() {
+        _uiState.update { it.copy(runnableOnly = !it.runnableOnly) }
+    }
+
+    fun setRamProfileOverride(gb: Int?) {
+        _uiState.update { it.copy(ramProfileOverrideGb = gb) }
+    }
+
+    fun togglePinModel(modelId: String) {
+        val current = _uiState.value.installedModels
+        val updated = current.map { if (it.id == modelId) it.copy(isPinned = !it.isPinned) else it }
+            .sortedWith(compareByDescending<LocalModel> { it.isPinned }.thenBy { it.sortIndex })
+            .mapIndexed { idx, m -> m.copy(sortIndex = idx) }
+        _uiState.update { it.copy(installedModels = updated, modelSortOrder = ModelSortOrder.CUSTOM) }
+        scope.launch { repository.saveModels(updated) }
+    }
+
+    fun moveModel(modelId: String, delta: Int) {
+        val ordered = _uiState.value.installedModels
+            .sortedWith(compareByDescending<LocalModel> { it.isPinned }.thenBy { it.sortIndex })
+            .toMutableList()
+        val idx = ordered.indexOfFirst { it.id == modelId }
+        if (idx < 0) return
+        val target = (idx + delta).coerceIn(0, ordered.lastIndex)
+        if (target == idx) return
+        val item = ordered.removeAt(idx)
+        ordered.add(target, item)
+        val reindexed = ordered.mapIndexed { i, m -> m.copy(sortIndex = i) }
+        _uiState.update { it.copy(installedModels = reindexed, modelSortOrder = ModelSortOrder.CUSTOM) }
+        scope.launch { repository.saveModels(reindexed) }
+    }
+
+    fun renameModel(modelId: String, newName: String) {
+        val clean = newName.trim()
+        if (clean.isEmpty()) return
+        val updated = _uiState.value.installedModels.map { if (it.id == modelId) it.copy(name = clean) else it }
+        _uiState.update { it.copy(installedModels = updated) }
+        scope.launch { repository.saveModels(updated) }
+        showNotice("Renamed model to $clean")
     }
 
     fun importLocalFile(file: File) {
