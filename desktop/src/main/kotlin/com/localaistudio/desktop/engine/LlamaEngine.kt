@@ -199,8 +199,12 @@ class LlamaEngine {
 
     fun release() {
         cancelGeneration()
-        nativeExecutor.execute { unloadInternal() }
-        nativeExecutor.shutdown()
+        if (!nativeExecutor.isShutdown) {
+            runCatching {
+                nativeExecutor.execute { unloadInternal() }
+                nativeExecutor.shutdown()
+            }
+        }
     }
 }
 
