@@ -21,6 +21,8 @@ desktop/src/main/resources/native/
 apple/.build/
 apple/.swiftpm/
 apple/DerivedData/
+apple/build-macos/
+apple/Sources/LocalAIStudio.entitlements
 apple/*.xcodeproj/
 apple/*.xcworkspace/
 
