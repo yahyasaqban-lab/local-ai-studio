@@ -38,6 +38,8 @@ final class StudioViewModel: ObservableObject {
     @Published var hayulaRunning: Bool = false
     @Published var hayulaEvents: [String] = []
     @Published var hayulaPendingApproval: HayulaApprovalRequest?
+    /// Images attached in the composer, sent with the next message.
+    @Published var pendingImages: [String] = []
 
     let deviceSpecs = AppleDeviceSpecs.current()
     let store: StudioStore
@@ -142,7 +144,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     var arrangedRepoFiles: [HfGgufFile] {
-        let filtered = runnableOnly ? selectedRepoFiles.filter { compatibility(for: $0.sizeBytes).isRunnable } : selectedRepoFiles
+        let filtered = runnableOnly ? selectedRepoFiles.filter { $0.isProjector || compatibility(for: $0.sizeBytes).isRunnable } : selectedRepoFiles
         switch modelSortOrder {
         case .custom, .bestFit:
             return filtered.sorted {
@@ -329,20 +331,72 @@ final class StudioViewModel: ObservableObject {
         updateRunSettings(RunSettings())
     }
 
+    // MARK: - Image attachments (vision models)
+
+    func attachImages(_ urls: [URL]) {
+        for url in urls {
+            do { pendingImages.append(try store.saveAttachment(from: url)) } catch { showNotice(error.localizedDescription) }
+        }
+        pendingImages = Array(pendingImages.prefix(8))
+    }
+
+    func attachImageData(_ data: Data, ext: String) {
+        do { pendingImages.append(try store.saveAttachment(data: data, ext: ext)) } catch { showNotice(error.localizedDescription) }
+        pendingImages = Array(pendingImages.prefix(8))
+    }
+
+    func removePendingImage(_ path: String) {
+        pendingImages.removeAll { $0 == path }
+    }
+
+    var loadedModelSupportsVision: Bool {
+        switch engineState {
+        case .ready(_, let info), .generating(_, let info): return info.supportsVision
+        default: return false
+        }
+    }
+
+    func importProjector(for model: LocalModel, from url: URL) {
+        do {
+            installedModels = try store.importProjector(for: model.id, from: url)
+            showNotice("Vision projector attached to \(model.name). Reload the model to use images.")
+        } catch {
+            showNotice(error.localizedDescription)
+        }
+    }
+
+    func removeProjector(from model: LocalModel) {
+        installedModels = store.setModelProjector(model.id, path: nil)
+        showNotice("Removed vision projector from \(model.name)")
+    }
+
     func sendUserMessage(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        let images = pendingImages
+        guard !text.isEmpty || !images.isEmpty else { return }
         if workbenchBackend == .localGguf {
             guard case .ready = engineState else {
                 showNotice("Load a local GGUF model first in Models.")
                 return
             }
         }
+        if !images.isEmpty {
+            guard workbenchBackend == .localGguf else {
+                showNotice("Images can only be sent to a local vision model. Switch the backend to Local.")
+                return
+            }
+            guard loadedModelSupportsVision else {
+                showNotice("The loaded model can't see images. Attach its mmproj vision projector in Models, then reload it.")
+                return
+            }
+        }
+        pendingImages = []
+        let content = text.isEmpty ? "Describe this image." : text
         mutateActiveSession { s in
             if s.messages.isEmpty {
-                s.title = String(text.replacingOccurrences(of: "\n", with: " ").prefix(42))
+                s.title = String(content.replacingOccurrences(of: "\n", with: " ").prefix(42))
             }
-            s.messages.append(ChatMessage(role: .user, content: text))
+            s.messages.append(ChatMessage(role: .user, content: content, images: images.isEmpty ? nil : images))
             s.updatedAt = Date()
         }
         runAssistantTurn()
@@ -853,8 +907,16 @@ final class StudioViewModel: ObservableObject {
                         )
                     }
                 }
-                installedModels = store.loadModels()
-                showNotice("Downloaded \(model.name)")
+                if isProjectorFileName(fileName) {
+                    let linked = store.linkDownloadedProjector(model)
+                    installedModels = store.loadModels()
+                    showNotice(linked > 0
+                        ? "Vision projector linked to \(linked) model(s) from \(repoId). Reload the model to use images."
+                        : "Downloaded vision projector. Download a model from \(repoId), or attach it from the model's menu.")
+                } else {
+                    installedModels = store.loadModels()
+                    showNotice("Downloaded \(model.name)")
+                }
             } catch is CancellationError {
             } catch {
                 showNotice(error.localizedDescription)

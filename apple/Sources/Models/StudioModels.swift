@@ -71,6 +71,10 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     var content: String
     var timestamp: Date = Date()
     var metrics: GenerationMetrics?
+    /// Absolute paths of attached images (copied into app storage). Optional so older sessions still decode.
+    var images: [String]?
+
+    var imagePaths: [String] { images ?? [] }
 }
 
 struct RunSettings: Codable, Equatable {
@@ -144,6 +148,13 @@ struct LocalModel: Identifiable, Codable, Equatable {
     var addedAt: Date = Date()
     var isPinned: Bool = false
     var sortIndex: Int = 0
+    /// Vision projector (mmproj GGUF) that gives this model image input, if any.
+    var mmprojPath: String?
+}
+
+/// Vision projector files ship next to models as `mmproj-*.gguf`; they are not chat models.
+func isProjectorFileName(_ name: String) -> Bool {
+    name.range(of: "mmproj", options: .caseInsensitive) != nil
 }
 
 struct NativeModelInfo: Codable, Equatable {
@@ -153,7 +164,26 @@ struct NativeModelInfo: Codable, Equatable {
     var trainContext: Int = 0
     var activeContext: Int = 0
     var hasChatTemplate: Bool = false
+    var supportsVision: Bool = false
     var llamaVersion: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case description, sizeBytes, paramCount, trainContext, activeContext, hasChatTemplate, supportsVision, llamaVersion
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        sizeBytes = try c.decodeIfPresent(Int64.self, forKey: .sizeBytes) ?? 0
+        paramCount = try c.decodeIfPresent(Int64.self, forKey: .paramCount) ?? 0
+        trainContext = try c.decodeIfPresent(Int.self, forKey: .trainContext) ?? 0
+        activeContext = try c.decodeIfPresent(Int.self, forKey: .activeContext) ?? 0
+        hasChatTemplate = try c.decodeIfPresent(Bool.self, forKey: .hasChatTemplate) ?? false
+        supportsVision = try c.decodeIfPresent(Bool.self, forKey: .supportsVision) ?? false
+        llamaVersion = try c.decodeIfPresent(String.self, forKey: .llamaVersion) ?? ""
+    }
 }
 
 enum RamFit {
@@ -288,6 +318,8 @@ struct HfGgufFile: Identifiable, Equatable {
     let sizeBytes: Int64
     let downloadUrl: URL
     let quantization: String?
+
+    var isProjector: Bool { isProjectorFileName(fileName) }
 }
 
 struct CuratedModel: Identifiable {

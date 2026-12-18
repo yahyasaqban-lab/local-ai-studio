@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
 #elseif canImport(AppKit)
@@ -20,6 +21,7 @@ struct WorkbenchView: View {
     let onToggleSettings: () -> Void
 
     @State private var composerText = ""
+    @State private var showImagePicker = false
     @State private var systemExpanded = false
 
     private let systemPresets: [(String, String)] = [
@@ -257,8 +259,40 @@ struct WorkbenchView: View {
 
             Divider()
 
+            if !viewModel.pendingImages.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(viewModel.pendingImages, id: \.self) { path in
+                            AttachmentThumbView(path: path, size: 56) {
+                                viewModel.removePendingImage(path)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+                }
+            }
+
             // Composer bar
             HStack(alignment: .bottom, spacing: 10) {
+                if !isUta && !isHayula {
+                    Button {
+                        showImagePicker = true
+                    } label: {
+                        Image(systemName: "photo")
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isGenerating)
+                    .help("Attach images (vision models)")
+                    .fileImporter(
+                        isPresented: $showImagePicker,
+                        allowedContentTypes: [.png, .jpeg, .bmp, .gif],
+                        allowsMultipleSelection: true
+                    ) { result in
+                        if case let .success(urls) = result { viewModel.attachImages(urls) }
+                    }
+                }
                 TextField(
                     isHayula ? "Assign a task to Hayula (Arabic/English)..."
                         : isUta ? "Send a task to the UTA agent..."
@@ -269,7 +303,7 @@ struct WorkbenchView: View {
                 .lineLimit(1...6)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit {
-                    if isReady && !isGenerating && !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if isReady && !isGenerating && (!composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !viewModel.pendingImages.isEmpty) {
                         let prompt = composerText
                         composerText = ""
                         viewModel.sendUserMessage(prompt)
@@ -295,7 +329,7 @@ struct WorkbenchView: View {
                             .frame(width: 22, height: 22)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!isReady || composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!isReady || (composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && viewModel.pendingImages.isEmpty))
                 }
             }
             .padding(12)
@@ -376,6 +410,14 @@ private struct TurnBubbleView: View {
                 .buttonStyle(.plain)
             }
 
+            if !message.imagePaths.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(message.imagePaths, id: \.self) { AttachmentThumbView(path: $0, size: 120) }
+                    }
+                }
+            }
+
             if isUser {
                 Text(message.content)
                     .font(.body)
@@ -396,5 +438,46 @@ private struct TurnBubbleView: View {
         .padding(12)
         .background(isUser ? Color.secondary.opacity(0.16) : Color.secondary.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+/// Thumbnail of an attached image; shows a placeholder when the file can't be read.
+struct AttachmentThumbView: View {
+    let path: String
+    let size: CGFloat
+    var onRemove: (() -> Void)? = nil
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Group {
+                #if canImport(UIKit)
+                if let img = UIImage(contentsOfFile: path) {
+                    Image(uiImage: img).resizable().scaledToFill()
+                } else {
+                    Image(systemName: "photo.badge.exclamationmark").foregroundStyle(.secondary)
+                }
+                #else
+                if let img = NSImage(contentsOfFile: path) {
+                    Image(nsImage: img).resizable().scaledToFill()
+                } else {
+                    Image(systemName: "photo.badge.exclamationmark").foregroundStyle(.secondary)
+                }
+                #endif
+            }
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(.secondary.opacity(0.3)))
+
+            if let onRemove {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark.circle.fill")
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, .black.opacity(0.6))
+                }
+                .buttonStyle(.plain)
+                .padding(2)
+                .accessibilityLabel("Remove image")
+            }
+        }
     }
 }

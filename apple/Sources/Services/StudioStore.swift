@@ -22,12 +22,19 @@ final class StudioStore {
         var saved: [LocalModel] = []
         if let data = try? Data(contentsOf: modelsIndexUrl),
            let decoded = try? JSONDecoder().decode([LocalModel].self, from: data) {
-            saved = decoded.filter { FileManager.default.fileExists(atPath: $0.filePath) }
+            saved = decoded
+                .filter { FileManager.default.fileExists(atPath: $0.filePath) && !isProjectorFileName($0.fileName) }
+                .map { m in
+                    var m = m
+                    if let p = m.mmprojPath, !FileManager.default.fileExists(atPath: p) { m.mmprojPath = nil }
+                    return m
+                }
         }
 
         let knownPaths = Set(saved.map { $0.filePath })
         if let files = try? FileManager.default.contentsOfDirectory(at: modelsDir, includingPropertiesForKeys: [.fileSizeKey]) {
-            for file in files where file.pathExtension.lowercased() == "gguf" && !knownPaths.contains(file.path) {
+            for file in files where file.pathExtension.lowercased() == "gguf" && !knownPaths.contains(file.path)
+                && !isProjectorFileName(file.lastPathComponent) {
                 if hasValidGgufHeader(at: file) {
                     let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
                     saved.append(LocalModel(
@@ -61,6 +68,75 @@ final class StudioStore {
         existing.insert(model, at: 0)
         saveModels(existing)
         return existing
+    }
+
+    // MARK: - Vision attachments and projectors
+
+    var attachmentsDir: URL {
+        let dir = appSupportDir.appendingPathComponent("attachments", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// Copies a picked image into app storage (PNG/JPEG/BMP/GIF, up to 20 MB) and returns its path.
+    func saveAttachment(from pickedUrl: URL) throws -> String {
+        let needsStop = pickedUrl.startAccessingSecurityScopedResource()
+        defer { if needsStop { pickedUrl.stopAccessingSecurityScopedResource() } }
+        let ext = pickedUrl.pathExtension.lowercased()
+        guard ["png", "jpg", "jpeg", "bmp", "gif"].contains(ext) else {
+            throw NSError(domain: "StudioStore", code: 10, userInfo: [NSLocalizedDescriptionKey: "Unsupported image type (.\(ext)). Use PNG, JPEG, BMP or GIF."])
+        }
+        let data = try Data(contentsOf: pickedUrl)
+        return try saveAttachment(data: data, ext: ext)
+    }
+
+    func saveAttachment(data: Data, ext: String) throws -> String {
+        guard data.count <= 20 * 1024 * 1024 else {
+            throw NSError(domain: "StudioStore", code: 11, userInfo: [NSLocalizedDescriptionKey: "Image must be under 20 MB."])
+        }
+        let target = attachmentsDir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+        try data.write(to: target, options: .atomic)
+        return target.path
+    }
+
+    /// Copies an mmproj GGUF into the models folder and links it to the model.
+    func importProjector(for modelId: UUID, from pickedUrl: URL) throws -> [LocalModel] {
+        let needsStop = pickedUrl.startAccessingSecurityScopedResource()
+        defer { if needsStop { pickedUrl.stopAccessingSecurityScopedResource() } }
+        guard hasValidGgufHeader(at: pickedUrl) else {
+            throw NSError(domain: "StudioStore", code: 12, userInfo: [NSLocalizedDescriptionKey: "Not a valid GGUF projector file."])
+        }
+        var name = sanitizeFileName(pickedUrl.lastPathComponent)
+        if !isProjectorFileName(name) { name = "mmproj-" + name }
+        var target = modelsDir.appendingPathComponent(name)
+        var counter = 2
+        while FileManager.default.fileExists(atPath: target.path) {
+            target = modelsDir.appendingPathComponent("\((name as NSString).deletingPathExtension)_\(counter).gguf")
+            counter += 1
+        }
+        try FileManager.default.copyItem(at: pickedUrl, to: target)
+        return setModelProjector(modelId, path: target.path)
+    }
+
+    /// Links a vision projector to one model; nil removes it.
+    func setModelProjector(_ modelId: UUID, path: String?) -> [LocalModel] {
+        var models = loadModels()
+        if let i = models.firstIndex(where: { $0.id == modelId }) { models[i].mmprojPath = path }
+        saveModels(models)
+        return models
+    }
+
+    /// Links a downloaded projector to the repo's installed models that have none. Returns how many were linked.
+    func linkDownloadedProjector(_ projector: LocalModel) -> Int {
+        guard let repo = projector.repoId else { return 0 }
+        var models = loadModels()
+        var linked = 0
+        for i in models.indices where models[i].repoId == repo && models[i].mmprojPath == nil {
+            models[i].mmprojPath = projector.filePath
+            linked += 1
+        }
+        saveModels(models)
+        return linked
     }
 
     func deleteModel(_ model: LocalModel) -> [LocalModel] {

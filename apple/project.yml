@@ -41,6 +41,7 @@ targets:
           - "$(inherited)"
           - "$(PROJECT_DIR)/../third_party/llama.cpp/include"
           - "$(PROJECT_DIR)/../third_party/llama.cpp/ggml/include"
+          - "$(PROJECT_DIR)/../third_party/llama.cpp/tools/mtmd"
       configs:
         Debug:
           SWIFT_OPTIMIZATION_LEVEL: -Onone

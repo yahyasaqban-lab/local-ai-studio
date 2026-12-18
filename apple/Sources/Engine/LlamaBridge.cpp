@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "llama.h"
+#include "mtmd.h"
+#include "mtmd-helper.h"
 
 namespace {
 
@@ -24,6 +26,8 @@ struct AppleLlamaHandle {
     int32_t n_ctx = 4096;
     int32_t n_batch = 512;
     std::vector<llama_token> cached_tokens;
+    // Vision projector (mmproj); null for text-only models.
+    mtmd_context * mctx = nullptr;
 };
 
 bool abort_callback_fn(void * data) {
@@ -169,6 +173,10 @@ void las_unload_model(void * raw_handle) {
     auto * handle = static_cast<AppleLlamaHandle *>(raw_handle);
     handle->abort_flag.store(true, std::memory_order_relaxed);
     handle->cached_tokens.clear();
+    if (handle->mctx) {
+        mtmd_free(handle->mctx);
+        handle->mctx = nullptr;
+    }
     if (handle->ctx) {
         llama_free(handle->ctx);
         handle->ctx = nullptr;
@@ -194,6 +202,33 @@ void las_cancel_generation(void * raw_handle) {
     static_cast<AppleLlamaHandle *>(raw_handle)->abort_flag.store(true, std::memory_order_relaxed);
 }
 
+bool las_load_projector(void * raw_handle, const char * mmproj_path, int32_t n_threads, bool use_gpu) {
+    if (!raw_handle || !mmproj_path || std::strlen(mmproj_path) == 0) return false;
+    auto * handle = static_cast<AppleLlamaHandle *>(raw_handle);
+    if (handle->mctx) {
+        mtmd_free(handle->mctx);
+        handle->mctx = nullptr;
+    }
+    mtmd_context_params params = mtmd_context_params_default();
+    params.use_gpu = use_gpu;
+    params.n_threads = std::max<int32_t>(1, n_threads);
+    params.print_timings = false;
+    handle->mctx = mtmd_init_from_file(mmproj_path, handle->model, params);
+    if (!handle->mctx) return false;
+    if (!mtmd_support_vision(handle->mctx)) {
+        mtmd_free(handle->mctx);
+        handle->mctx = nullptr;
+        return false;
+    }
+    llama_memory_clear(llama_get_memory(handle->ctx), true);
+    handle->cached_tokens.clear();
+    return true;
+}
+
+const char * las_media_marker(void) {
+    return mtmd_default_marker();
+}
+
 char * las_get_model_info_json(void * raw_handle) {
     if (!raw_handle) {
         return strdup("{}");
@@ -215,6 +250,7 @@ char * las_get_model_info_json(void * raw_handle) {
     json += "\"trainContext\":" + std::to_string(train_ctx) + ",";
     json += "\"activeContext\":" + std::to_string(active_ctx) + ",";
     json += "\"hasChatTemplate\":" + std::string(has_template ? "true" : "false") + ",";
+    json += "\"supportsVision\":" + std::string(handle->mctx ? "true" : "false") + ",";
     json += "\"llamaVersion\":\"" + escape_json(llama_version()) + "\"";
     json += "}";
     return strdup(json.c_str());
@@ -231,6 +267,9 @@ int32_t las_generate_chat(
     const char * const * roles_c,
     const char * const * contents_c,
     int32_t n_messages,
+    const uint8_t * const * image_data,
+    const size_t * image_sizes,
+    int32_t n_images,
     const char * const * stop_sequences_c,
     int32_t n_stop_sequences,
     const char * grammar_gbnf_c,
@@ -263,6 +302,12 @@ int32_t las_generate_chat(
         contents.emplace_back(contents_c[i] ? contents_c[i] : "");
     }
 
+    const bool use_media = n_images > 0 && image_data && image_sizes;
+    if (use_media && !handle->mctx) {
+        if (on_error) on_error("This model has no vision projector loaded. Attach an mmproj file to the model in Models.", user_data);
+        return -8;
+    }
+
     std::vector<std::string> stop_sequences;
     if (stop_sequences_c && n_stop_sequences > 0) {
         for (int32_t i = 0; i < n_stop_sequences; ++i) {
@@ -275,6 +320,8 @@ int32_t las_generate_chat(
     const std::string grammar_gbnf = grammar_gbnf_c ? grammar_gbnf_c : "";
     const std::string prompt = apply_chat_template(handle->model, roles, contents);
 
+    std::vector<llama_token> prompt_tokens;
+    if (!use_media) {
     int32_t n_prompt_tokens = -llama_tokenize(
         handle->vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
         nullptr, 0, true, true
@@ -284,7 +331,7 @@ int32_t las_generate_chat(
         return -4;
     }
 
-    std::vector<llama_token> prompt_tokens(static_cast<size_t>(n_prompt_tokens));
+    prompt_tokens.resize(static_cast<size_t>(n_prompt_tokens));
     if (llama_tokenize(
             handle->vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()),
             prompt_tokens.data(), static_cast<int32_t>(prompt_tokens.size()), true, true) < 0) {
@@ -301,6 +348,7 @@ int32_t las_generate_chat(
         trimmed.insert(trimmed.end(), prompt_tokens.end() - static_cast<std::ptrdiff_t>(keep_tail), prompt_tokens.end());
         prompt_tokens = std::move(trimmed);
     }
+    }  // !use_media
 
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler * smpl = llama_sampler_chain_init(sparams);
@@ -331,7 +379,12 @@ int32_t las_generate_chat(
 
     // Multi-turn KV-cache prefix reuse
     llama_memory_t mem = llama_get_memory(handle->ctx);
-    const size_t max_reuse = std::min(handle->cached_tokens.size(), prompt_tokens.size() > 1 ? prompt_tokens.size() - 1 : 0);
+    if (use_media) {
+        // Image token positions don't map to text tokens, so media turns always start fresh.
+        llama_memory_clear(mem, true);
+        handle->cached_tokens.clear();
+    }
+    const size_t max_reuse = use_media ? 0 : std::min(handle->cached_tokens.size(), prompt_tokens.size() > 1 ? prompt_tokens.size() - 1 : 0);
     size_t common_prefix = 0;
     while (common_prefix < max_reuse && handle->cached_tokens[common_prefix] == prompt_tokens[common_prefix]) {
         common_prefix++;
@@ -341,7 +394,7 @@ int32_t las_generate_chat(
     if (common_prefix > 0 && llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common_prefix), -1)) {
         prefill_start = static_cast<int32_t>(common_prefix);
         handle->cached_tokens.resize(common_prefix);
-    } else {
+    } else if (!use_media) {
         llama_memory_clear(mem, true);
         handle->cached_tokens.clear();
     }
@@ -354,10 +407,51 @@ int32_t las_generate_chat(
     }
 
     const auto t_start = std::chrono::steady_clock::now();
-    const int32_t total_prompt = static_cast<int32_t>(prompt_tokens.size());
+    int32_t total_prompt = static_cast<int32_t>(prompt_tokens.size());
     int32_t prefill_rc = 0;
+    llama_pos media_n_past = 0;
+    if (use_media) {
+        std::vector<mtmd_bitmap *> bitmaps;
+        bool decode_ok = true;
+        for (int32_t i = 0; i < n_images; ++i) {
+            mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(
+                handle->mctx, image_data[i], image_sizes[i], false, mtmd_helper_init_opt_default());
+            if (w.video_ctx) mtmd_helper_video_free(w.video_ctx);
+            if (!w.bitmap) { decode_ok = false; break; }
+            bitmaps.push_back(w.bitmap);
+        }
+        mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+        int32_t tok_rc = -1;
+        if (decode_ok) {
+            mtmd_input_text text{prompt.c_str(), prompt.size(), true, true};
+            tok_rc = mtmd_tokenize(handle->mctx, chunks, &text, bitmaps.data(), bitmaps.size());
+        }
+        for (auto * b : bitmaps) mtmd_bitmap_free(b);
+        std::string media_error;
+        if (!decode_ok) {
+            media_error = "Could not read one of the attached images (supported: PNG, JPEG, BMP, GIF).";
+        } else if (tok_rc == 1) {
+            media_error = "Image count doesn't match the image markers in the conversation.";
+        } else if (tok_rc != 0) {
+            media_error = "Failed to preprocess the attached image (code " + std::to_string(tok_rc) + ").";
+        } else if (mtmd_helper_get_n_pos(chunks) > handle->n_ctx - 64) {
+            media_error = "The conversation with its images is longer than the context window. Increase the context length or start a new prompt.";
+        }
+        if (media_error.empty()) {
+            total_prompt = static_cast<int32_t>(mtmd_helper_get_n_tokens(chunks));
+            prefill_rc = mtmd_helper_eval_chunks(
+                handle->mctx, handle->ctx, chunks, 0, 0, handle->n_batch, true, &media_n_past);
+        }
+        mtmd_input_chunks_free(chunks);
+        if (!media_error.empty()) {
+            llama_sampler_free(smpl);
+            llama_batch_ext_free(batch);
+            if (on_error) on_error(media_error.c_str(), user_data);
+            return -9;
+        }
+    }
 
-    for (int32_t offset = prefill_start; offset < total_prompt; offset += handle->n_batch) {
+    for (int32_t offset = prefill_start; !use_media && offset < total_prompt; offset += handle->n_batch) {
         if (handle->abort_flag.load(std::memory_order_relaxed)) {
             prefill_rc = 2;
             break;
@@ -390,7 +484,7 @@ int32_t las_generate_chat(
         return 0;
     }
 
-    int32_t n_cur = total_prompt;
+    int32_t n_cur = use_media ? static_cast<int32_t>(media_n_past) : total_prompt;
     int32_t n_generated = 0;
     int64_t ttft_ms = 0;
     const int32_t token_budget = std::max<int32_t>(1, max_tokens);
@@ -448,7 +542,7 @@ int32_t las_generate_chat(
         llama_batch_ext_set_pos(batch, idx, &pos);
         llama_batch_ext_set_output_logits(batch, idx, true);
         if (llama_process(handle->ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) break;
-        handle->cached_tokens.push_back(next_token);
+        if (!use_media) handle->cached_tokens.push_back(next_token);
         n_cur++;
     }
 

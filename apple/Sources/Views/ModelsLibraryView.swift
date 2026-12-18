@@ -6,6 +6,8 @@ struct ModelsLibraryView: View {
 
     @State private var selectedSegment = 0
     @State private var showFileImporter = false
+    /// When set, the file importer is picking a vision projector for this model instead of importing a model.
+    @State private var projectorTarget: LocalModel?
     @State private var showTokenSheet = false
     @State private var tokenDraft = ""
     @State private var renamingModel: LocalModel?
@@ -127,8 +129,14 @@ struct ModelsLibraryView: View {
             allowedContentTypes: [UTType.data, UTType.item],
             allowsMultipleSelection: false
         ) { result in
+            let target = projectorTarget
+            projectorTarget = nil
             if case let .success(urls) = result, let picked = urls.first {
-                viewModel.importLocalFile(picked)
+                if let target {
+                    viewModel.importProjector(for: target, from: picked)
+                } else {
+                    viewModel.importLocalFile(picked)
+                }
             }
         }
         .sheet(isPresented: $showTokenSheet) {
@@ -210,9 +218,16 @@ struct ModelsLibraryView: View {
                         Text(compat.detail)
                             .font(.caption2.monospaced())
                             .foregroundStyle(availabilityTint(compat.availability))
-                        Text("\(formatByteCount(model.sizeBytes)) • \(model.quantization ?? "GGUF") • \(compat.speedTier)")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Text("\(formatByteCount(model.sizeBytes)) • \(model.quantization ?? "GGUF") • \(compat.speedTier)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                            if model.mmprojPath != nil {
+                                Label("Vision", systemImage: "eye")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(.mint)
+                            }
+                        }
 
                         HStack(spacing: 10) {
                             if isLoaded {
@@ -245,6 +260,18 @@ struct ModelsLibraryView: View {
                                 Image(systemName: "pencil")
                             }
                             .buttonStyle(.borderless)
+                            Button {
+                                if model.mmprojPath != nil {
+                                    viewModel.removeProjector(from: model)
+                                } else {
+                                    projectorTarget = model
+                                    showFileImporter = true
+                                }
+                            } label: {
+                                Image(systemName: model.mmprojPath != nil ? "eye.slash" : "photo.badge.plus")
+                            }
+                            .buttonStyle(.borderless)
+                            .help(model.mmprojPath != nil ? "Remove vision projector" : "Attach vision projector (mmproj)")
                             Button(role: .destructive) {
                                 viewModel.deleteModel(model)
                             } label: {
@@ -319,10 +346,14 @@ struct ModelsLibraryView: View {
                                     .foregroundStyle(availabilityTint(compat.availability))
                                 HStack(spacing: 6) {
                                     Text(formatByteCount(file.sizeBytes)).font(.caption.monospaced()).foregroundStyle(.secondary)
-                                    if let q = file.quantization {
-                                        Text(q).font(.caption.monospaced()).foregroundStyle(.blue)
+                                    if file.isProjector {
+                                        Text("Vision projector").font(.caption.monospaced()).foregroundStyle(.mint)
+                                    } else {
+                                        if let q = file.quantization {
+                                            Text(q).font(.caption.monospaced()).foregroundStyle(.blue)
+                                        }
+                                        AvailabilityBadgeView(compat: compat)
                                     }
-                                    AvailabilityBadgeView(compat: compat)
                                 }
                             }
                             Spacer()

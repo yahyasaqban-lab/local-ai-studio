@@ -24,7 +24,18 @@ Android and desktop share one Kotlin module, [`shared/agents`](shared/agents/), 
   - Resumable HTTPS downloads (`Range` resume + `GGUF` magic header validation + optional HF access token for gated repos)
   - Native local `.gguf` file import (Android SAF, iOS/iPadOS Files app, macOS/Windows file picker)
   - Real-time RAM fit indicator (`Fits RAM` / `Tight RAM` / `May OOM`)
+- **Vision Models (image input)**: Chat about images with multimodal GGUF models (SmolVLM, Qwen2.5-VL, Gemma 3, LLaVA, ...) through llama.cpp's `mtmd` library. See [Vision models](#vision-models) below.
 - **Prompt Library & Export**: Persistent local sessions + 1-click export as Markdown or JSON.
+
+### Vision models
+
+A vision model is two GGUF files: the language model and a vision projector (`mmproj-*.gguf`) from the same repo.
+
+1. In **Models**, download the model, then download the repo's `mmproj` file (labeled *Vision projector*). The projector links itself to the models from that repo. For a model you imported yourself, use the image button on its row to pick the projector file.
+2. Load (or reload) the model. Its row shows a **Vision** badge.
+3. In the Workbench, use the image button next to the prompt box to attach up to 8 images (PNG, JPEG, BMP or GIF), then send. A message can be images only.
+
+Images are copied into app storage and kept with the session. They work only with the Local backend; turns with images skip KV-cache prefix reuse. The projector runs on the GPU on desktop (when GPU layers are on) and Apple, and on the CPU on Android.
 
 ## Agent Network: UTA v7.1 + Hayula Agents
 

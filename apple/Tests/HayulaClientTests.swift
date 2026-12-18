@@ -18,7 +18,10 @@ final class FakeHayulaProtocol: URLProtocol {
         }
         Self.seen.append(req)
         let path = request.url?.path ?? ""
-        let (code, body) = Self.routes.first(where: { path.hasPrefix($0.key) })?.value ?? (404, "")
+        // Longest matching prefix wins, so "/api/runs" never shadows "/api/runs/{id}/events".
+        let (code, body) = Self.routes
+            .filter { path.hasPrefix($0.key) }
+            .max(by: { $0.key.count < $1.key.count })?.value ?? (404, "")
         let resp = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(body.utf8))

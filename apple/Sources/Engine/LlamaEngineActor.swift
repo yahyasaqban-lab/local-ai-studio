@@ -91,6 +91,10 @@ final class LlamaEngineService: @unchecked Sendable {
                 }
 
                 self.handle = raw
+                if let projector = model.mmprojPath, FileManager.default.fileExists(atPath: projector) {
+                    // A projector that fails to load leaves the model usable for text.
+                    _ = projector.withCString { las_load_projector(raw, $0, Int32(settings.threads), settings.gpuLayers != 0) }
+                }
                 var info = NativeModelInfo()
                 if let cJson = las_get_model_info_json(raw) {
                     let jsonStr = String(cString: cJson)
@@ -150,9 +154,41 @@ final class LlamaEngineService: @unchecked Sendable {
                     roles.append("system")
                     contents.append(systemInstruction)
                 }
+                // One marker per image, ahead of the text, in the same order as the image bytes.
+                var images: [Data] = []
+                var missingImages = 0
+                let marker = messages.contains { !$0.imagePaths.isEmpty } ? String(cString: las_media_marker()) : ""
                 for msg in messages {
                     roles.append(msg.role.rawValue)
-                    contents.append(msg.content)
+                    let readable = msg.imagePaths.compactMap { path -> Data? in
+                        let data = try? Data(contentsOf: URL(fileURLWithPath: path))
+                        if data == nil { missingImages += 1 }
+                        return data
+                    }
+                    images.append(contentsOf: readable)
+                    contents.append(String(repeating: marker + "\n", count: readable.count) + msg.content)
+                }
+                if missingImages > 0 {
+                    continuation.yield(.failed("\(missingImages) attached image(s) are missing from storage."))
+                    continuation.finish()
+                    return
+                }
+                // Copy image bytes into stable C buffers for the duration of the call.
+                let imageBuffers: [UnsafeMutablePointer<UInt8>] = images.map { data in
+                    let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: max(1, data.count))
+                    data.copyBytes(to: buf, count: data.count)
+                    return buf
+                }
+                let imagePtrs = UnsafeMutablePointer<UnsafePointer<UInt8>?>.allocate(capacity: max(1, images.count))
+                let imageSizes = UnsafeMutablePointer<Int>.allocate(capacity: max(1, images.count))
+                for (i, buf) in imageBuffers.enumerated() {
+                    imagePtrs[i] = UnsafePointer(buf)
+                    imageSizes[i] = images[i].count
+                }
+                defer {
+                    imageBuffers.forEach { $0.deallocate() }
+                    imagePtrs.deallocate()
+                    imageSizes.deallocate()
                 }
 
                 let cRoles = roles.map { strdup($0) }
@@ -207,6 +243,9 @@ final class LlamaEngineService: @unchecked Sendable {
                                     rolesConst,
                                     contentsConst,
                                     Int32(roles.count),
+                                    images.isEmpty ? nil : UnsafePointer(imagePtrs),
+                                    images.isEmpty ? nil : UnsafePointer(imageSizes),
+                                    Int32(images.count),
                                     stopsConst,
                                     Int32(cStops.count),
                                     grammarPtr,
