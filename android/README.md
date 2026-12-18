@@ -26,7 +26,7 @@ An **AI Studio–inspired** native Android workbench for running quantized **GGU
 
 ### Option 1: Build with Android Studio (Local)
 Install **Android Studio Ladybug (2024.2+)** (includes JDK 17, Android SDK 35, NDK, and CMake 3.22.1+):
-1. Open `/Users/yahya/Documents/R/local-ai-studio-android` in Android Studio.
+1. Open the `android/` folder of this repo in Android Studio.
 2. *(Optional faster/offline sync)* Pre-clone `llama.cpp`:
    ```bash
    git clone --depth 1 --branch v1.1.1 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
