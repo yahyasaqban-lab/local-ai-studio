@@ -37,6 +37,7 @@ import com.localaistudio.app.uta.HayulaAgentClient
 import com.localaistudio.app.uta.HayulaApprovalRequest
 import com.localaistudio.app.uta.HayulaSnapshot
 import com.localaistudio.app.uta.extractHayulaUrlAndToken
+import com.localaistudio.app.uta.parseHayulaApproval
 import com.localaistudio.app.uta.UtaAgentClient
 import com.localaistudio.app.uta.UtaDaemonSnapshot
 import com.localaistudio.app.uta.UtaLocalServer
@@ -401,11 +402,7 @@ class StudioViewModel(
             _uiState.update { it.copy(hayulaRunId = runId) }
             hayulaClient.followRun(s.hayulaUrl, s.hayulaToken, runId) { type, summary, obj ->
                 val approval = if (type == "approval_request") {
-                    HayulaApprovalRequest(
-                        requestId = obj["request_id"]?.toString()?.trim('"').orEmpty(),
-                        kind = obj["kind"]?.toString()?.trim('"').orEmpty(),
-                        detail = obj["detail"]?.toString()?.trim('"').orEmpty()
-                    )
+                    parseHayulaApproval(obj)
                 } else null
                 _uiState.update { st ->
                     st.copy(

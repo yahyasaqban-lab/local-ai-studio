@@ -39,6 +39,7 @@ import com.localaistudio.desktop.uta.HayulaAgentClient
 import com.localaistudio.desktop.uta.HayulaApprovalRequest
 import com.localaistudio.desktop.uta.HayulaSnapshot
 import com.localaistudio.desktop.uta.extractHayulaUrlAndToken
+import com.localaistudio.desktop.uta.parseHayulaApproval
 import com.localaistudio.desktop.uta.UtaAgentClient
 import com.localaistudio.desktop.uta.UtaDaemonSnapshot
 import com.localaistudio.desktop.uta.UtaLocalServer
@@ -400,11 +401,7 @@ class DesktopController(
             _uiState.update { it.copy(hayulaRunId = runId) }
             hayulaClient.followRun(s.hayulaUrl, s.hayulaToken, runId) { type, summary, obj ->
                 val approval = if (type == "approval_request") {
-                    HayulaApprovalRequest(
-                        requestId = obj["request_id"]?.toString()?.trim('"').orEmpty(),
-                        kind = obj["kind"]?.toString()?.trim('"').orEmpty(),
-                        detail = obj["detail"]?.toString()?.trim('"').orEmpty()
-                    )
+                    parseHayulaApproval(obj)
                 } else null
                 _uiState.update { st ->
                     st.copy(

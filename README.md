@@ -26,22 +26,30 @@ A **Google AI Studio–inspired** multi-platform local LLM workbench for **Andro
 
 ## Agent Network: UTA v7.1 + Hayula Agents
 
-Every platform has an **Agents Hub** (Desktop: *UTA* tab, Android: *UTA* tab, Apple: *Agents Hub*) that makes Local AI Studio the shared local LLM for a network of agents:
+Every platform has an **Agents Hub** (Desktop: *Agents Hub* button, Android: *Agents* tab, Apple: *Agents Hub* in the sidebar) that makes Local AI Studio the shared local LLM for a network of agents:
 
 | Node | Role | Default port |
 |---|---|---|
 | Local AI Studio provider server | OpenAI-compatible `/v1/models`, `/v1/chat/completions` (SSE, `response_format: json_object`, `tools` → `tool_calls`) | `8080` (also `1234`, `3456` presets) |
 | [UTA](https://github.com/yahyasaqban-lab/uta) agent daemon | Coding agent (`uta api` / `uta web`); the app can link it, set tool permissions and chat with it from the Workbench | `8765` |
-| [Hayula Agents](https://github.com/yahyasaqban-lab/hayula-agents) dashboard | Autonomous Arabic-first agent (`hayula dashboard`); the app can link its provider, start/cancel runs and stream events | `5050` |
+| [Hayula Agents](https://github.com/yahyasaqban-lab/hayula-agents) dashboard | Autonomous Arabic-first agent (`hayula dashboard`); the app can link its provider, chat with it from the Workbench, start/cancel runs, stream events and approve or deny tool calls | `5050` |
 
 ```bash
 # UTA auto-discovers :8080 / :1234 / :3456, or point it explicitly:
 uta --base-url http://localhost:8080/v1 --model "<loaded model>"
 
 # Hayula: "Link Hayula" writes only model.provider/base_url/model in ~/hayula-agents/config.yaml
-hayula dashboard            # paste the printed one-time token into the app
-hayula dashboard --host 0.0.0.0   # needed to drive it from a phone/tablet over LAN
+hayula dashboard                     # paste the printed http://127.0.0.1:5050/#token=... URL into the app
+hayula dashboard --host 192.168.1.25 # from a phone/tablet: use your computer's LAN IP, not 0.0.0.0
 ```
+
+### Chatting with Hayula from the Workbench
+
+Pick **Hayula** as the Workbench backend (or press *Chat* in the Agents Hub). Each message you send starts a Hayula run; its model responses stream into the conversation and tool calls appear inline. When Hayula needs permission for an action (a shell command, a file write), an **Approve / Deny** banner appears above the conversation and in the Agents Hub. Stop cancels the run.
+
+- Paste the full startup URL, including `#token=...`, into the URL field; the app splits out the token.
+- Hayula validates the `Host` header, so `--host 0.0.0.0` is rejected by the dashboard. Start it with the LAN IP you'll connect to.
+- Linking to a Hayula host that isn't `localhost` turns on LAN serving for the provider server automatically, so Hayula can reach the model loaded in the app.
 
 Security defaults: the provider server binds to `127.0.0.1`; LAN (`0.0.0.0`) is opt-in with an optional bearer token. Cleartext `http://` clients are limited to localhost / private LAN addresses. Tokens are kept in memory and never logged. GGUF models have no native function calling, so `tools` are described in the system prompt and `<tool_call>{...}</tool_call>` output is converted to OpenAI `tool_calls` (non-streaming requests).
 
@@ -78,7 +86,11 @@ cd desktop
 ```
 
 ### iPhone, iPad & macOS (Native SwiftUI)
-Requires Xcode 16+ and [XcodeGen](https://github.com/yonaskolb/XcodeGen):
+Requires Xcode 16+ and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`). On a fresh Mac, finish Xcode's one-time setup first, or CMake can't find a compiler:
+```bash
+sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+sudo xcodebuild -runFirstLaunch
+```
 ```bash
 # 1. Build universal Apple llama.xcframework with Metal GPU
 cd third_party/llama.cpp

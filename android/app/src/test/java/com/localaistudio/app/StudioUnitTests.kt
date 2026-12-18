@@ -180,4 +180,28 @@ class StudioUnitTests {
         assertEquals("http://192.168.1.25:5050/", u2)
         assertEquals("http://192.168.1.25:5050/#token=xyz789&foo=1".substringAfter("#token=").substringBefore("&"), t2)
     }
+
+    @Test
+    fun parsesHayulaApprovalWithQuotesAndArabic() {
+        val obj = kotlinx.serialization.json.Json.parseToJsonElement(
+            """{"type":"approval_request","request_id":"r-42","kind":"shell",""" +
+                """"detail":"echo \"مرحبا\" > out.txt\nrm -rf build","reasons":["writes files","deletes"]}"""
+        ).let { it as kotlinx.serialization.json.JsonObject }
+        val req = com.localaistudio.app.uta.parseHayulaApproval(obj)
+        assertEquals("r-42", req.requestId)
+        assertEquals("shell", req.kind)
+        assertEquals("echo \"مرحبا\" > out.txt\nrm -rf build", req.detail)
+        assertEquals(listOf("writes files", "deletes"), req.reasons)
+    }
+
+    @Test
+    fun parsesHayulaApprovalWithMissingFields() {
+        val obj = kotlinx.serialization.json.Json.parseToJsonElement("""{"type":"approval_request","detail":null}""")
+            as kotlinx.serialization.json.JsonObject
+        val req = com.localaistudio.app.uta.parseHayulaApproval(obj)
+        assertEquals("", req.requestId)
+        assertEquals("action", req.kind)
+        assertEquals("", req.detail)
+        assertTrue(req.reasons.isEmpty())
+    }
 }

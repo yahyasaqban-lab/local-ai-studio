@@ -10,7 +10,9 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -30,6 +32,22 @@ data class HayulaApprovalRequest(
     val detail: String,
     val reasons: List<String> = emptyList(),
 )
+
+/**
+ * Builds an approval request from a Hayula `approval_request` event. Reads JSON string
+ * values directly so quotes, escapes and non-ASCII text in `detail` survive intact.
+ */
+internal fun parseHayulaApproval(obj: JsonObject): HayulaApprovalRequest {
+    fun s(k: String) = (obj[k] as? JsonPrimitive)?.contentOrNull
+    return HayulaApprovalRequest(
+        requestId = s("request_id").orEmpty(),
+        kind = s("kind") ?: "action",
+        detail = s("detail").orEmpty(),
+        reasons = (obj["reasons"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+            ?: emptyList(),
+    )
+}
 
 data class HayulaSnapshot(
     val reachable: Boolean,
@@ -237,13 +255,10 @@ class HayulaAgentClient {
                         emitToken("\n> 🔧 **$name** `$args`\n")
                     }
                     "approval_request" -> {
-                        val reqId = s("request_id").orEmpty()
-                        val kind = s("kind") ?: "action"
-                        val detail = s("detail").orEmpty()
-                        val reasons = obj["reasons"]?.jsonArray
-                            ?.mapNotNull { it.jsonPrimitive.contentOrNull }
-                            ?: emptyList()
-                        onApproval(HayulaApprovalRequest(reqId, kind, detail, reasons))
+                        val req = parseHayulaApproval(obj)
+                        val kind = req.kind
+                        val detail = req.detail
+                        onApproval(req)
                         emitToken("\n> ⚠️ **Approval requested ($kind)**: `$detail` — use the Approve / Deny banner.\n")
                     }
                     "approval_decision" -> {
