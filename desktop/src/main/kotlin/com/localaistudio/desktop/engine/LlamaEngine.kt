@@ -78,6 +78,10 @@ class LlamaEngine {
 
         nativeHandle = handle
         activeModel = model
+        model.mmprojPath?.takeIf { java.io.File(it).isFile }?.let { projector ->
+            // A projector that fails to load leaves the model usable for text.
+            LlamaNative.nativeLoadProjector(handle, projector, threads.coerceIn(1, 32), gpuLayers != 0)
+        }
         val infoJson = LlamaNative.nativeGetModelInfoJson(handle)
         activeInfo = runCatching { json.decodeFromString<NativeModelInfo>(infoJson) }
             .getOrDefault(NativeModelInfo())
@@ -126,9 +130,24 @@ class LlamaEngine {
             roles += "system"
             contents += systemInstruction.trim()
         }
-        messages.forEach {
-            roles += it.role.apiValue
-            contents += it.content
+        val images = mutableListOf<ByteArray>()
+        val marker = if (messages.any { it.images.isNotEmpty() }) LlamaNative.nativeMediaMarker() else ""
+        val missing = mutableListOf<String>()
+        messages.forEach { msg ->
+            roles += msg.role.apiValue
+            // One marker per image, ahead of the text, in the order the bytes are passed.
+            val readable = msg.images.mapNotNull { path ->
+                runCatching { java.io.File(path).readBytes() }.getOrNull().also { if (it == null) missing += path }
+            }
+            images += readable
+            contents += if (readable.isEmpty()) msg.content
+            else readable.joinToString("") { "$marker\n" } + msg.content
+        }
+        if (missing.isNotEmpty()) {
+            trySend(GenerationEvent.Failed("${missing.size} attached image(s) are missing from disk."))
+            _state.value = EngineState.Ready(model, activeInfo)
+            close()
+            return@callbackFlow
         }
 
         val utf8Decoder = IncrementalUtf8Decoder()
@@ -158,6 +177,7 @@ class LlamaEngine {
                 handle = handle,
                 roles = roles.toTypedArray(),
                 contents = contents.toTypedArray(),
+                images = images.toTypedArray(),
                 stopSequences = settings.stopSequences.toTypedArray(),
                 grammarGbnf = settings.resolveGrammarGbnf(),
                 temperature = settings.temperature,

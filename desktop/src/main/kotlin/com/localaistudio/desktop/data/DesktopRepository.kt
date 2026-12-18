@@ -36,11 +36,15 @@ class DesktopRepository(
 
     suspend fun loadModels(): List<LocalModel> = withContext(Dispatchers.IO) {
         val saved = readJsonOrDefault<List<LocalModel>>(modelsIndexFile) { emptyList() }
-        val existing = saved.filter { File(it.filePath).exists() && File(it.filePath).length() > 0 }
+        val existing = saved
+            .filter { File(it.filePath).exists() && File(it.filePath).length() > 0 }
+            .filterNot { isProjectorFileName(it.fileName) }
+            .map { m -> if (m.mmprojPath != null && !File(m.mmprojPath).exists()) m.copy(mmprojPath = null) else m }
         val knownPaths = existing.map { it.filePath }.toSet()
 
         val discovered = modelsDir.listFiles()
             ?.filter { it.isFile && it.extension.equals("gguf", ignoreCase = true) && it.absolutePath !in knownPaths }
+            ?.filterNot { isProjectorFileName(it.name) }
             ?.filter { hasValidGgufHeader(it) }
             ?.map { file ->
                 LocalModel(
@@ -96,6 +100,51 @@ class DesktopRepository(
         )
         registerModel(model)
         model
+    }
+
+    /** Folder for images attached to chat messages. */
+    val attachmentsDir: File = File(appDataDir, "attachments").apply { mkdirs() }
+
+    /**
+     * Copies an image into the attachments folder so the conversation keeps working if the
+     * original moves. Accepts PNG, JPEG, BMP and GIF up to 20 MB.
+     */
+    suspend fun saveAttachment(source: File): File = withContext(Dispatchers.IO) {
+        val ext = source.extension.lowercase()
+        require(ext in setOf("png", "jpg", "jpeg", "bmp", "gif")) { "Unsupported image type: .$ext (use PNG, JPEG, BMP or GIF)" }
+        require(source.length() in 1..(20L * 1024 * 1024)) { "Image must be under 20 MB" }
+        val target = File(attachmentsDir, "${java.util.UUID.randomUUID()}.$ext")
+        source.copyTo(target)
+        target
+    }
+
+    /** Links a vision projector to one model. Pass null to remove it. */
+    suspend fun setModelProjector(modelId: String, projectorPath: String?): List<LocalModel> = withContext(Dispatchers.IO) {
+        if (projectorPath != null) {
+            val f = File(projectorPath)
+            require(f.isFile && hasValidGgufHeader(f)) { "Not a valid GGUF projector file" }
+        }
+        val updated = loadModels().map { if (it.id == modelId) it.copy(mmprojPath = projectorPath) else it }
+        saveModels(updated)
+        updated
+    }
+
+    /**
+     * After a projector download (which arrives registered like a model), drops it from the
+     * model list and links it to every installed model from the same repo.
+     * Returns how many models were linked.
+     */
+    suspend fun linkDownloadedProjector(projector: LocalModel): Int = withContext(Dispatchers.IO) {
+        val all = loadModels()
+        var linked = 0
+        val updated = all.map {
+            if (projector.repoId != null && it.repoId == projector.repoId && it.mmprojPath == null) {
+                linked++
+                it.copy(mmprojPath = projector.filePath)
+            } else it
+        }
+        saveModels(updated)
+        linked
     }
 
     suspend fun deleteModel(model: LocalModel): List<LocalModel> = withContext(Dispatchers.IO) {

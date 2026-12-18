@@ -17,6 +17,9 @@ set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+# Multimodal (vision) library: tools/mtmd, built without the rest of the tools
+set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 
 if(APPLE)
     # Embed Metal shader library directly into libllama_studio.dylib for Apple Silicon / macOS
@@ -47,7 +50,7 @@ endif()
 add_library(llama_studio SHARED llama_desktop_jni.cpp)
 
 target_include_directories(llama_studio PRIVATE ${JNI_INCLUDE_DIRS})
-target_link_libraries(llama_studio PRIVATE llama)
+target_link_libraries(llama_studio PRIVATE llama mtmd)
 
 if(NOT MSVC)
     target_compile_options(llama_studio PRIVATE -O3)

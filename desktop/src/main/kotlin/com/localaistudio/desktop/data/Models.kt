@@ -68,7 +68,9 @@ data class ChatMessage(
     val role: ChatRole,
     val content: String,
     val timestampMs: Long = System.currentTimeMillis(),
-    val metrics: GenerationMetrics? = null
+    val metrics: GenerationMetrics? = null,
+    /** Absolute paths of attached images (copied into the app's attachments folder). */
+    val images: List<String> = emptyList()
 )
 
 @Serializable
@@ -122,8 +124,13 @@ data class LocalModel(
     val quantization: String? = null,
     val addedAtMs: Long = System.currentTimeMillis(),
     val isPinned: Boolean = false,
-    val sortIndex: Int = 0
+    val sortIndex: Int = 0,
+    /** Vision projector (mmproj GGUF) that gives this model image input, if any. */
+    val mmprojPath: String? = null
 )
+
+/** Vision projector files ship next to models as `mmproj-*.gguf`; they are not chat models. */
+fun isProjectorFileName(name: String): Boolean = name.contains("mmproj", ignoreCase = true)
 
 @Serializable
 data class NativeModelInfo(
@@ -133,6 +140,7 @@ data class NativeModelInfo(
     val trainContext: Int = 0,
     val activeContext: Int = 0,
     val hasChatTemplate: Boolean = false,
+    val supportsVision: Boolean = false,
     val llamaVersion: String = ""
 )
 
@@ -246,7 +254,9 @@ data class HfGgufFile(
     val sizeBytes: Long,
     val downloadUrl: String,
     val quantization: String?
-)
+) {
+    val isProjector: Boolean get() = isProjectorFileName(fileName)
+}
 
 data class CuratedModel(
     val displayName: String,

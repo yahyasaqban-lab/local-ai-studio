@@ -15,6 +15,7 @@ import com.localaistudio.desktop.data.LocalModel
 import com.localaistudio.desktop.data.ModelCompatibility
 import com.localaistudio.desktop.data.ModelSortOrder
 import com.localaistudio.desktop.data.RunSettings
+import com.localaistudio.desktop.data.isProjectorFileName
 import com.localaistudio.desktop.data.queryHostSpecs
 import com.localaistudio.desktop.engine.EngineState
 import com.localaistudio.agents.GenerationEvent
@@ -89,6 +90,8 @@ data class DesktopUiState(
     val hayulaRunning: Boolean = false,
     val hayulaEvents: List<String> = emptyList(),
     val hayulaPendingApproval: HayulaApprovalRequest? = null,
+    /** Images attached in the composer, waiting to be sent with the next message. */
+    val pendingImages: List<String> = emptyList(),
 ) {
     val activeSession: ChatSession?
         get() = sessions.firstOrNull { it.id == activeSessionId } ?: sessions.firstOrNull()
@@ -146,7 +149,7 @@ data class DesktopUiState(
     val arrangedRepoFiles: List<HfGgufFile>
         get() {
             val filtered = if (runnableOnly) {
-                selectedRepoFiles.filter { compatibilityFor(it.sizeBytes, alreadyInstalled = false).isRunnable }
+                selectedRepoFiles.filter { it.isProjector || compatibilityFor(it.sizeBytes, alreadyInstalled = false).isRunnable }
             } else {
                 selectedRepoFiles
             }
@@ -567,15 +570,68 @@ class DesktopController(
         updateRunSettings(RunSettings())
     }
 
+    // --- Image attachments (vision models) ---
+
+    fun attachImages(files: List<File>) {
+        scope.launch {
+            val saved = mutableListOf<String>()
+            for (f in files) {
+                runCatching { repository.saveAttachment(f) }
+                    .onSuccess { saved += it.absolutePath }
+                    .onFailure { showNotice(it.message ?: "Could not attach ${f.name}") }
+            }
+            if (saved.isNotEmpty()) _uiState.update { it.copy(pendingImages = (it.pendingImages + saved).take(8)) }
+        }
+    }
+
+    fun removePendingImage(path: String) {
+        _uiState.update { it.copy(pendingImages = it.pendingImages - path) }
+    }
+
+    /** True when the loaded local model has a vision projector. */
+    fun loadedModelSupportsVision(): Boolean = when (val st = engine.state.value) {
+        is EngineState.Ready -> st.info.supportsVision
+        is EngineState.Generating -> st.info.supportsVision
+        else -> false
+    }
+
+    fun setModelProjector(model: LocalModel, projector: File?) {
+        scope.launch {
+            runCatching { repository.setModelProjector(model.id, projector?.absolutePath) }
+                .onSuccess { updated ->
+                    _uiState.update { it.copy(installedModels = updated) }
+                    showNotice(
+                        if (projector == null) "Removed vision projector from ${model.name}"
+                        else "Vision projector attached to ${model.name}. Reload the model to use images."
+                    )
+                }
+                .onFailure { showNotice(it.message ?: "Could not attach projector") }
+        }
+    }
+
     fun sendUserMessage(rawText: String) {
         val text = rawText.trim()
-        if (text.isEmpty()) return
+        val images = _uiState.value.pendingImages
+        if (text.isEmpty() && images.isEmpty()) return
         val backend = _uiState.value.workbenchBackend
         if (backend == WorkbenchBackend.LOCAL_GGUF && engine.state.value !is EngineState.Ready) {
             showNotice("Load a local GGUF model first from the Models tab, or switch to UTA Agent.")
             return
         }
-        val userMsg = ChatMessage(role = ChatRole.USER, content = text)
+        if (images.isNotEmpty() && backend != WorkbenchBackend.LOCAL_GGUF) {
+            showNotice("Images can only be sent to a local vision model. Switch the backend to Local GGUF.")
+            return
+        }
+        if (images.isNotEmpty() && !loadedModelSupportsVision()) {
+            showNotice("The loaded model can't see images. Attach its mmproj vision projector in Models, then reload it.")
+            return
+        }
+        _uiState.update { it.copy(pendingImages = emptyList()) }
+        val userMsg = ChatMessage(
+            role = ChatRole.USER,
+            content = text.ifEmpty { "Describe this image." },
+            images = images
+        )
         updateActiveSession { s ->
             val newTitle = if (s.messages.isEmpty()) text.replace('\n', ' ').take(44) else s.title
             s.copy(title = newTitle, messages = s.messages + userMsg, updatedAtMs = System.currentTimeMillis())
@@ -820,9 +876,17 @@ class DesktopController(
                         s.copy(activeDownloads = s.activeDownloads + (taskId to DownloadTaskState(taskId, displayName, dl, total)))
                     }
                 }
+                if (isProjectorFileName(fileName)) {
+                    val linked = repository.linkDownloadedProjector(model)
+                    showNotice(
+                        if (linked > 0) "Vision projector linked to $linked model(s) from $repoId. Reload the model to use images."
+                        else "Downloaded vision projector. Download a model from $repoId, or attach it from the model's menu."
+                    )
+                } else {
+                    showNotice("Downloaded ${model.name}")
+                }
                 val models = repository.loadModels()
                 _uiState.update { it.copy(installedModels = models, hostSpecs = queryHostSpecs(repository.modelsDir)) }
-                showNotice("Downloaded ${model.name}")
             } catch (_: CancellationException) {
             } catch (e: Exception) {
                 showNotice(e.message ?: "Download failed")

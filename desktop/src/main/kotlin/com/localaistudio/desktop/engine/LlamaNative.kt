@@ -101,10 +101,17 @@ object LlamaNative {
     external fun nativeCancelGeneration(handle: Long)
     external fun nativeGetModelInfoJson(handle: Long): String
 
+    /** Loads a vision projector (mmproj) for the loaded model; true when image input is available. */
+    external fun nativeLoadProjector(handle: Long, mmprojPath: String, nThreads: Int, useGpu: Boolean): Boolean
+
+    /** Marker that stands for one image inside message text. */
+    external fun nativeMediaMarker(): String
+
     external fun nativeGenerateChat(
         handle: Long,
         roles: Array<String>,
         contents: Array<String>,
+        images: Array<ByteArray>,
         stopSequences: Array<String>,
         grammarGbnf: String,
         temperature: Float,

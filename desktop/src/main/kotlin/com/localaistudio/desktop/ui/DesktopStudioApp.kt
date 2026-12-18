@@ -40,6 +40,9 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.HideImage
+import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FileOpen
@@ -119,6 +122,7 @@ import com.localaistudio.desktop.data.formatBytes
 import com.localaistudio.desktop.data.isMacOs
 import com.localaistudio.desktop.engine.EngineState
 import java.awt.FileDialog
+import androidx.compose.ui.graphics.toComposeImageBitmap
 import java.awt.Frame
 import java.io.File
 import kotlin.math.roundToInt
@@ -177,6 +181,8 @@ fun DesktopStudioApp(controller: DesktopController) {
                         engineState = engineState,
                         onUpdateSystem = controller::updateSystemInstruction,
                         onSend = controller::sendUserMessage,
+                        onAttachImages = controller::attachImages,
+                        onRemoveImage = controller::removePendingImage,
                         onStop = controller::stopGeneration,
                         onRegenerate = controller::regenerateLast,
                         onClear = controller::clearActiveSession,
@@ -373,6 +379,8 @@ private fun DesktopWorkbenchPane(
     engineState: EngineState,
     onUpdateSystem: (String) -> Unit,
     onSend: (String) -> Unit,
+    onAttachImages: (List<File>) -> Unit,
+    onRemoveImage: (String) -> Unit,
     onStop: () -> Unit,
     onRegenerate: () -> Unit,
     onClear: () -> Unit,
@@ -726,6 +734,12 @@ private fun DesktopWorkbenchPane(
                                     }
                                 }
                                 Spacer(Modifier.height(6.dp))
+                                if (msg.images.isNotEmpty()) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        msg.images.forEach { AttachmentThumb(it, size = 140.dp) }
+                                    }
+                                    Spacer(Modifier.height(8.dp))
+                                }
                                 if (isUser) {
                                     SelectionContainer { Text(msg.content, style = MaterialTheme.typography.bodyLarge) }
                                 } else {
@@ -779,12 +793,42 @@ private fun DesktopWorkbenchPane(
         }
 
         // Composer with Cmd+Enter / Ctrl+Enter shortcut
+        val canSend = (composer.isNotBlank() || uiState.pendingImages.isNotEmpty()) && isReady
         Surface(color = MaterialTheme.colorScheme.surface) {
+          Column {
+            if (uiState.pendingImages.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    uiState.pendingImages.forEach { path ->
+                        AttachmentThumb(path, size = 64.dp, onRemove = { onRemoveImage(path) })
+                    }
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth().padding(14.dp),
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (!isAgentMode) {
+                    IconButton(
+                        onClick = {
+                            val dialog = FileDialog(null as Frame?, "Attach Images", FileDialog.LOAD)
+                            dialog.isMultipleMode = true
+                            dialog.setFilenameFilter { _, name ->
+                                name.substringAfterLast('.', "").lowercase() in setOf("png", "jpg", "jpeg", "bmp", "gif")
+                            }
+                            dialog.isVisible = true
+                            val picked = dialog.files.toList()
+                            if (picked.isNotEmpty()) onAttachImages(picked)
+                        },
+                        enabled = !isGenerating,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(Icons.Rounded.Image, "Attach image (vision models)")
+                    }
+                }
                 OutlinedTextField(
                     value = composer,
                     onValueChange = { composer = it },
@@ -795,7 +839,7 @@ private fun DesktopWorkbenchPane(
                                 event.key == Key.Enter &&
                                 (event.isMetaPressed || event.isCtrlPressed)
                             ) {
-                                if (composer.isNotBlank() && isReady && !isGenerating) {
+                                if (canSend && !isGenerating) {
                                     val text = composer
                                     composer = ""
                                     onSend(text)
@@ -830,13 +874,14 @@ private fun DesktopWorkbenchPane(
                             composer = ""
                             onSend(text)
                         },
-                        enabled = composer.isNotBlank() && isReady,
+                        enabled = canSend,
                         modifier = Modifier.size(48.dp)
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.Send, "Run")
                     }
                 }
             }
+          }
         }
     }
 }
@@ -1116,6 +1161,12 @@ private fun DesktopModelsPane(
                                             }
                                             Text(model.name, style = MaterialTheme.typography.titleMedium)
                                             AvailabilityBadge(compat)
+                                            if (model.mmprojPath != null) {
+                                                Surface(shape = RoundedCornerShape(6.dp), color = StudioTeal.copy(alpha = 0.18f)) {
+                                                    Text("Vision", style = MaterialTheme.typography.labelSmall, color = StudioTeal,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                                                }
+                                            }
                                         }
                                         Text(
                                             compat.detail,
@@ -1163,6 +1214,28 @@ private fun DesktopModelsPane(
                                             modifier = Modifier.size(30.dp)
                                         ) {
                                             Icon(Icons.Rounded.Edit, "Rename", modifier = Modifier.size(16.dp))
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                if (model.mmprojPath != null) {
+                                                    controller.setModelProjector(model, null)
+                                                } else {
+                                                    val dialog = FileDialog(null as Frame?, "Attach Vision Projector (mmproj .gguf)", FileDialog.LOAD)
+                                                    dialog.setFilenameFilter { _, name -> name.endsWith(".gguf", ignoreCase = true) }
+                                                    dialog.isVisible = true
+                                                    val dir = dialog.directory
+                                                    val name = dialog.file
+                                                    if (dir != null && name != null) controller.setModelProjector(model, File(dir, name))
+                                                }
+                                            },
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(
+                                                if (model.mmprojPath != null) Icons.Rounded.HideImage else Icons.Rounded.Image,
+                                                if (model.mmprojPath != null) "Remove vision projector" else "Attach vision projector (mmproj)",
+                                                tint = if (model.mmprojPath != null) StudioTeal else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(16.dp)
+                                            )
                                         }
 
                                         Spacer(Modifier.width(4.dp))
@@ -1236,9 +1309,14 @@ private fun DesktopModelsPane(
                                                 AvailabilityBadge(compat)
                                             }
                                             Text(compat.detail, style = MaterialTheme.typography.labelSmall, color = availabilityColor(compat.availability))
-                                            Text("${formatBytes(file.sizeBytes)} • ${file.quantization ?: "GGUF"}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            Text(
+                                                if (file.isProjector) "${formatBytes(file.sizeBytes)} • Vision projector — download it to let this repo's models see images"
+                                                else "${formatBytes(file.sizeBytes)} • ${file.quantization ?: "GGUF"}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (file.isProjector) StudioTeal else MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
                                         }
-                                        Button(onClick = { controller.downloadHfFile(file) }) { Text("Download") }
+                                        Button(onClick = { controller.downloadHfFile(file) }) { Text(if (file.isProjector) "Download projector" else "Download") }
                                     }
                                 }
                             }
@@ -1911,6 +1989,44 @@ private fun DesktopUtaPane(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/** Thumbnail of an attached image; shows a placeholder if the file can't be read. */
+@Composable
+private fun AttachmentThumb(path: String, size: androidx.compose.ui.unit.Dp, onRemove: (() -> Unit)? = null) {
+    val bitmap = remember(path) {
+        runCatching {
+            org.jetbrains.skia.Image.makeFromEncoded(File(path).readBytes()).toComposeImageBitmap()
+        }.getOrNull()
+    }
+    Box(modifier = Modifier.size(size)) {
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            if (bitmap != null) {
+                androidx.compose.foundation.Image(
+                    bitmap = bitmap,
+                    contentDescription = File(path).name,
+                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.BrokenImage, "Image missing", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        if (onRemove != null) {
+            FilledIconButton(
+                onClick = onRemove,
+                modifier = Modifier.align(Alignment.TopEnd).padding(2.dp).size(20.dp)
+            ) {
+                Icon(Icons.Rounded.Close, "Remove image", modifier = Modifier.size(12.dp))
             }
         }
     }

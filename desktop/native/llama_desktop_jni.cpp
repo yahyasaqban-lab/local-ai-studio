@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "llama.h"
+#include "mtmd.h"
+#include "mtmd-helper.h"
 
 namespace {
 
@@ -24,6 +26,8 @@ struct LlamaSessionHandle {
     int32_t n_ctx = 4096;
     int32_t n_batch = 512;
     std::vector<llama_token> cached_tokens;
+    // Vision projector (mmproj); null for text-only models.
+    mtmd_context * mctx = nullptr;
 };
 
 bool abort_callback_fn(void * data) {
@@ -240,6 +244,10 @@ Java_com_localaistudio_desktop_engine_LlamaNative_nativeUnloadModel(
     auto * handle = reinterpret_cast<LlamaSessionHandle *>(handle_ptr);
     handle->abort_flag.store(true, std::memory_order_relaxed);
     handle->cached_tokens.clear();
+    if (handle->mctx) {
+        mtmd_free(handle->mctx);
+        handle->mctx = nullptr;
+    }
     if (handle->ctx) {
         llama_free(handle->ctx);
         handle->ctx = nullptr;
@@ -280,6 +288,57 @@ Java_com_localaistudio_desktop_engine_LlamaNative_nativeCancelGeneration(
     handle->abort_flag.store(true, std::memory_order_relaxed);
 }
 
+// Loads a vision projector (mmproj GGUF) for the loaded model. Returns true when the
+// projector loaded and supports image input.
+JNIEXPORT jboolean JNICALL
+Java_com_localaistudio_desktop_engine_LlamaNative_nativeLoadProjector(
+    JNIEnv * env,
+    jobject /* thiz */,
+    jlong handle_ptr,
+    jstring jmmproj_path,
+    jint n_threads,
+    jboolean use_gpu
+) {
+    if (handle_ptr == 0) {
+        return JNI_FALSE;
+    }
+    auto * handle = reinterpret_cast<LlamaSessionHandle *>(handle_ptr);
+    if (handle->mctx) {
+        mtmd_free(handle->mctx);
+        handle->mctx = nullptr;
+    }
+    const std::string path = jstring_to_utf8(env, jmmproj_path);
+    if (path.empty()) {
+        return JNI_FALSE;
+    }
+    mtmd_context_params params = mtmd_context_params_default();
+    params.use_gpu = use_gpu == JNI_TRUE;
+    params.n_threads = std::max<int32_t>(1, n_threads);
+    params.print_timings = false;
+    handle->mctx = mtmd_init_from_file(path.c_str(), handle->model, params);
+    if (!handle->mctx) {
+        return JNI_FALSE;
+    }
+    if (!mtmd_support_vision(handle->mctx)) {
+        mtmd_free(handle->mctx);
+        handle->mctx = nullptr;
+        return JNI_FALSE;
+    }
+    // Positions from an earlier text-only turn are still valid, but drop them to be safe.
+    llama_memory_clear(llama_get_memory(handle->ctx), true);
+    handle->cached_tokens.clear();
+    return JNI_TRUE;
+}
+
+// The marker that stands for one image inside message text.
+JNIEXPORT jstring JNICALL
+Java_com_localaistudio_desktop_engine_LlamaNative_nativeMediaMarker(
+    JNIEnv * env,
+    jobject /* thiz */
+) {
+    return env->NewStringUTF(mtmd_default_marker());
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_localaistudio_desktop_engine_LlamaNative_nativeGetModelInfoJson(
     JNIEnv * env,
@@ -306,6 +365,7 @@ Java_com_localaistudio_desktop_engine_LlamaNative_nativeGetModelInfoJson(
     json += "\"trainContext\":" + std::to_string(n_ctx_train) + ",";
     json += "\"activeContext\":" + std::to_string(active_ctx) + ",";
     json += "\"hasChatTemplate\":" + std::string(has_template ? "true" : "false") + ",";
+    json += "\"supportsVision\":" + std::string(handle->mctx ? "true" : "false") + ",";
     json += "\"llamaVersion\":\"" + escape_json(llama_version()) + "\"";
     json += "}";
 
@@ -319,6 +379,7 @@ Java_com_localaistudio_desktop_engine_LlamaNative_nativeGenerateChat(
     jlong handle_ptr,
     jobjectArray jroles,
     jobjectArray jcontents,
+    jobjectArray jimages,
     jobjectArray jstop_sequences,
     jstring jgrammar_gbnf,
     jfloat temperature,
@@ -373,6 +434,28 @@ Java_com_localaistudio_desktop_engine_LlamaNative_nativeGenerateChat(
         env->DeleteLocalRef(jcontent);
     }
 
+    // Encoded image files (PNG/JPEG/...), in the order their markers appear in the prompt.
+    std::vector<std::vector<unsigned char>> images;
+    if (jimages) {
+        const jsize n_images = env->GetArrayLength(jimages);
+        for (jsize i = 0; i < n_images; ++i) {
+            auto jimg = static_cast<jbyteArray>(env->GetObjectArrayElement(jimages, i));
+            if (!jimg) {
+                continue;
+            }
+            const jsize len = env->GetArrayLength(jimg);
+            std::vector<unsigned char> buf(static_cast<size_t>(len));
+            env->GetByteArrayRegion(jimg, 0, len, reinterpret_cast<jbyte *>(buf.data()));
+            env->DeleteLocalRef(jimg);
+            images.push_back(std::move(buf));
+        }
+    }
+    const bool use_media = !images.empty();
+    if (use_media && !handle->mctx) {
+        notify_error("This model has no vision projector loaded. Attach an mmproj file to the model in Models.");
+        return -8;
+    }
+
     std::vector<std::string> stop_sequences;
     if (jstop_sequences) {
         const jsize n_stops = env->GetArrayLength(jstop_sequences);
@@ -389,6 +472,8 @@ Java_com_localaistudio_desktop_engine_LlamaNative_nativeGenerateChat(
     const std::string grammar_gbnf = jstring_to_utf8(env, jgrammar_gbnf);
     const std::string prompt = apply_chat_template(handle->model, roles, contents);
 
+    std::vector<llama_token> prompt_tokens;
+    if (!use_media) {
     int32_t n_prompt_tokens = -llama_tokenize(
         handle->vocab,
         prompt.c_str(),
@@ -403,7 +488,7 @@ Java_com_localaistudio_desktop_engine_LlamaNative_nativeGenerateChat(
         return -4;
     }
 
-    std::vector<llama_token> prompt_tokens(static_cast<size_t>(n_prompt_tokens));
+    prompt_tokens.resize(static_cast<size_t>(n_prompt_tokens));
     if (llama_tokenize(
             handle->vocab,
             prompt.c_str(),
@@ -429,6 +514,7 @@ Java_com_localaistudio_desktop_engine_LlamaNative_nativeGenerateChat(
         );
         prompt_tokens = std::move(trimmed);
     }
+    }  // !use_media
 
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler * smpl = llama_sampler_chain_init(sparams);
@@ -478,7 +564,12 @@ Java_com_localaistudio_desktop_engine_LlamaNative_nativeGenerateChat(
     }
 
     llama_memory_t mem = llama_get_memory(handle->ctx);
-    const size_t max_reuse = std::min(
+    if (use_media) {
+        // Image token positions don't map to text tokens, so media turns always start fresh.
+        llama_memory_clear(mem, true);
+        handle->cached_tokens.clear();
+    }
+    const size_t max_reuse = use_media ? 0 : std::min(
         handle->cached_tokens.size(),
         prompt_tokens.size() > 1 ? prompt_tokens.size() - 1 : 0
     );
@@ -497,7 +588,7 @@ Java_com_localaistudio_desktop_engine_LlamaNative_nativeGenerateChat(
             llama_memory_clear(mem, true);
             handle->cached_tokens.clear();
         }
-    } else {
+    } else if (!use_media) {
         llama_memory_clear(mem, true);
         handle->cached_tokens.clear();
     }
@@ -510,9 +601,57 @@ Java_com_localaistudio_desktop_engine_LlamaNative_nativeGenerateChat(
     }
 
     const auto t_start = std::chrono::steady_clock::now();
-    const int32_t total_prompt = static_cast<int32_t>(prompt_tokens.size());
+    int32_t total_prompt = static_cast<int32_t>(prompt_tokens.size());
     int32_t prefill_rc = 0;
-    for (int32_t offset = prefill_start; offset < total_prompt; offset += handle->n_batch) {
+    llama_pos media_n_past = 0;
+    if (use_media) {
+        std::vector<mtmd_bitmap *> bitmaps;
+        bool decode_ok = true;
+        for (size_t i = 0; i < images.size(); ++i) {
+            mtmd_helper_bitmap_wrapper w = mtmd_helper_bitmap_init_from_buf(
+                handle->mctx, images[i].data(), images[i].size(), false, mtmd_helper_init_opt_default());
+            if (w.video_ctx) {
+                mtmd_helper_video_free(w.video_ctx);
+            }
+            if (!w.bitmap) {
+                decode_ok = false;
+                break;
+            }
+            bitmaps.push_back(w.bitmap);
+        }
+        mtmd_input_chunks * chunks = mtmd_input_chunks_init();
+        int32_t tok_rc = -1;
+        if (decode_ok) {
+            mtmd_input_text text{prompt.c_str(), prompt.size(), true, true};
+            tok_rc = mtmd_tokenize(handle->mctx, chunks, &text, bitmaps.data(), bitmaps.size());
+        }
+        for (auto * b : bitmaps) {
+            mtmd_bitmap_free(b);
+        }
+        std::string media_error;
+        if (!decode_ok) {
+            media_error = "Could not read one of the attached images (supported: PNG, JPEG, BMP, GIF).";
+        } else if (tok_rc == 1) {
+            media_error = "Image count doesn't match the image markers in the conversation.";
+        } else if (tok_rc != 0) {
+            media_error = "Failed to preprocess the attached image (code " + std::to_string(tok_rc) + ").";
+        } else if (mtmd_helper_get_n_pos(chunks) > handle->n_ctx - 64) {
+            media_error = "The conversation with its images is longer than the context window. Increase the context length or start a new prompt.";
+        }
+        if (media_error.empty()) {
+            total_prompt = static_cast<int32_t>(mtmd_helper_get_n_tokens(chunks));
+            prefill_rc = mtmd_helper_eval_chunks(
+                handle->mctx, handle->ctx, chunks, 0, 0, handle->n_batch, true, &media_n_past);
+        }
+        mtmd_input_chunks_free(chunks);
+        if (!media_error.empty()) {
+            llama_sampler_free(smpl);
+            llama_batch_ext_free(batch);
+            notify_error(media_error);
+            return -9;
+        }
+    }
+    for (int32_t offset = prefill_start; !use_media && offset < total_prompt; offset += handle->n_batch) {
         if (handle->abort_flag.load(std::memory_order_relaxed)) {
             prefill_rc = 2;
             break;
@@ -556,7 +695,7 @@ Java_com_localaistudio_desktop_engine_LlamaNative_nativeGenerateChat(
         return 0;
     }
 
-    int32_t n_cur = total_prompt;
+    int32_t n_cur = use_media ? static_cast<int32_t>(media_n_past) : total_prompt;
     int32_t n_generated = 0;
     int64_t ttft_ms = 0;
     const int32_t token_budget = std::max<int32_t>(1, max_tokens);
@@ -646,7 +785,9 @@ Java_com_localaistudio_desktop_engine_LlamaNative_nativeGenerateChat(
         if (rc != 0) {
             break;
         }
-        handle->cached_tokens.push_back(next_token);
+        if (!use_media) {
+            handle->cached_tokens.push_back(next_token);
+        }
         n_cur++;
     }
 
