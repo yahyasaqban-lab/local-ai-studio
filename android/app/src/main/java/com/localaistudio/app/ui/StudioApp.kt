@@ -203,7 +203,7 @@ fun StudioApp(viewModel: StudioViewModel) {
                                     text = when (uiState.activeTab) {
                                         StudioTab.WORKBENCH -> uiState.activeSession?.title ?: "Workbench"
                                         StudioTab.MODELS -> "Model Library"
-                                        StudioTab.UTA -> "UTA v7.1 Hub"
+                                        StudioTab.UTA -> "Agents Hub"
                                     },
                                     style = MaterialTheme.typography.titleMedium,
                                     maxLines = 1,
@@ -217,6 +217,10 @@ fun StudioApp(viewModel: StudioViewModel) {
                                     uiState.workbenchBackend == WorkbenchBackend.UTA_AGENT && uiState.activeTab == StudioTab.WORKBENCH -> {
                                         if (uiState.utaDaemonSnapshot.reachable) "UTA Agent • v${uiState.utaDaemonSnapshot.version}"
                                         else "UTA Agent • ${uiState.utaDaemonUrl}"
+                                    }
+                                    uiState.workbenchBackend == WorkbenchBackend.HAYULA_AGENT && uiState.activeTab == StudioTab.WORKBENCH -> {
+                                        if (uiState.hayulaSnapshot.reachable) "Hayula • v${uiState.hayulaSnapshot.version}"
+                                        else "Hayula • ${uiState.hayulaUrl}"
                                     }
                                     else -> when (val st = engineState) {
                                         is EngineState.Idle -> "Tap to select model"
@@ -389,7 +393,7 @@ fun StudioApp(viewModel: StudioViewModel) {
                         icon = {
                             BadgedBox(
                                 badge = {
-                                    if (uiState.utaServerStatus.isRunning || uiState.utaDaemonSnapshot.reachable) {
+                                    if (uiState.utaServerStatus.isRunning || uiState.utaDaemonSnapshot.reachable || uiState.hayulaSnapshot.reachable) {
                                         Badge(containerColor = StudioTeal)
                                     }
                                 }
@@ -397,7 +401,7 @@ fun StudioApp(viewModel: StudioViewModel) {
                                 Icon(Icons.Rounded.Code, contentDescription = null)
                             }
                         },
-                        label = { Text("UTA") }
+                        label = { Text("Agents") }
                     )
                 }
             }
@@ -420,6 +424,7 @@ fun StudioApp(viewModel: StudioViewModel) {
                         onOpenModels = { viewModel.selectTab(StudioTab.MODELS) },
                         onOpenUta = { viewModel.selectTab(StudioTab.UTA) },
                         onSetBackend = viewModel::setWorkbenchBackend,
+                        onAnswerHayulaApproval = viewModel::answerHayulaApproval,
                         onOpenRunSettings = { showRunSettings = true }
                     )
                     StudioTab.MODELS -> ModelsScreen(
@@ -462,6 +467,12 @@ fun StudioApp(viewModel: StudioViewModel) {
                         onUpdateHayulaUrl = viewModel::updateHayulaUrl,
                         onUpdateHayulaToken = viewModel::updateHayulaToken,
                         onProbeHayula = viewModel::probeHayula,
+                        onLinkHayula = viewModel::linkLocalStudioToHayula,
+                        onOpenHayulaInWorkbench = {
+                            viewModel.setWorkbenchBackend(WorkbenchBackend.HAYULA_AGENT)
+                            viewModel.selectTab(StudioTab.WORKBENCH)
+                        },
+                        onAnswerHayulaApproval = viewModel::answerHayulaApproval,
                         onRunHayula = viewModel::runHayulaTask,
                         onCancelHayula = viewModel::cancelHayulaRun,
                         onNotify = viewModel::showNotice

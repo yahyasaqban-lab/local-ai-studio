@@ -32,13 +32,15 @@ struct WorkbenchView: View {
     var body: some View {
         let session = viewModel.activeSession
         let isUta = viewModel.workbenchBackend == .utaAgent
+        let isHayula = viewModel.workbenchBackend == .hayulaAgent
+        let isAgent = isUta || isHayula
         let isReady: Bool = {
-            if isUta { return true }
+            if isAgent { return true }
             if case .ready = viewModel.engineState { return true }
             return false
         }()
         let isGenerating: Bool = {
-            if isUta { return viewModel.isUtaStreaming }
+            if isAgent { return viewModel.isUtaStreaming }
             if case .generating = viewModel.engineState { return true }
             return false
         }()
@@ -162,6 +164,12 @@ struct WorkbenchView: View {
                 Divider()
             }
 
+            // Inline Hayula tool-approval banner
+            if let req = viewModel.hayulaPendingApproval {
+                HayulaApprovalBanner(request: req) { viewModel.answerHayulaApproval($0) }
+                Divider()
+            }
+
             // Messages or empty state
             if let session, !session.messages.isEmpty || isGenerating {
                 ScrollViewReader { proxy in
@@ -225,7 +233,11 @@ struct WorkbenchView: View {
                         .foregroundStyle(.blue)
                     Text("Local AI Studio")
                         .font(.title2.bold())
-                    Text(isReady
+                    Text(isHayula
+                         ? "Chatting with Hayula Agents at \(viewModel.hayulaUrl). Each message runs as a Hayula task; tool calls that need approval show a banner above."
+                         : isUta
+                         ? "Chatting with the UTA agent at \(viewModel.utaDaemonUrl)."
+                         : isReady
                          ? "Model loaded with Apple Metal GPU. Enter a prompt below to run completely offline."
                          : "Download a GGUF model from Hugging Face or import a local .gguf file to get started.")
                         .font(.subheadline)
@@ -248,7 +260,9 @@ struct WorkbenchView: View {
             // Composer bar
             HStack(alignment: .bottom, spacing: 10) {
                 TextField(
-                    isReady ? "Type a prompt to run locally..." : "Load a local GGUF model first...",
+                    isHayula ? "Assign a task to Hayula (Arabic/English)..."
+                        : isUta ? "Send a task to the UTA agent..."
+                        : isReady ? "Type a prompt to run locally..." : "Load a local GGUF model first...",
                     text: $composerText,
                     axis: .vertical
                 )
@@ -287,6 +301,37 @@ struct WorkbenchView: View {
             .padding(12)
             .background(.ultraThinMaterial)
         }
+    }
+}
+
+struct HayulaApprovalBanner: View {
+    let request: HayulaApprovalRequest
+    let onAnswer: (Bool) -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "exclamationmark.shield")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Approval needed (\(request.kind.isEmpty ? "tool" : request.kind))")
+                    .font(.caption.bold())
+                Text(request.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+            }
+            Spacer()
+            Button("Deny") { onAnswer(false) }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            Button("Approve") { onAnswer(true) }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.14))
     }
 }
 

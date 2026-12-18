@@ -73,6 +73,9 @@ fun UtaScreen(
     onUpdateHayulaUrl: (String) -> Unit,
     onUpdateHayulaToken: (String) -> Unit,
     onProbeHayula: () -> Unit,
+    onLinkHayula: () -> Unit,
+    onOpenHayulaInWorkbench: () -> Unit,
+    onAnswerHayulaApproval: (Boolean) -> Unit,
     onRunHayula: (String, Boolean) -> Unit,
     onCancelHayula: () -> Unit,
     onNotify: (String) -> Unit
@@ -405,14 +408,14 @@ fun UtaScreen(
                         style = MaterialTheme.typography.titleMedium
                     )
                     Text(
-                        "Run `hayula dashboard --host 0.0.0.0` on your computer, then enter its LAN URL and the one-time token. The dashboard only accepts allowed Host headers, so use the LAN IP it prints.",
+                        "Run `hayula dashboard --host <PC_LAN_IP>` on your computer (not 0.0.0.0 — Hayula validates the Host header), then paste its `#token=` URL here.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     OutlinedTextField(
                         value = uiState.hayulaUrl,
                         onValueChange = onUpdateHayulaUrl,
-                        label = { Text("Hayula dashboard URL") },
+                        label = { Text("Hayula dashboard URL (or full #token= URL)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -424,8 +427,29 @@ fun UtaScreen(
                         visualTransformation = PasswordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Text("Status: ${hs.message}", style = MaterialTheme.typography.labelMedium)
-                    FilledTonalButton(onClick = onProbeHayula) { Text("Connect / Probe") }
+                    Text("Status: ${hs.message}" + if (hs.model.isNotBlank()) " • ${hs.provider} / ${hs.model}" else "", style = MaterialTheme.typography.labelMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(onClick = onProbeHayula) { Text("Probe") }
+                        Button(onClick = onLinkHayula) { Text("Push Provider") }
+                        OutlinedButton(onClick = onOpenHayulaInWorkbench) { Text("Chat") }
+                    }
+                    uiState.hayulaPendingApproval?.let { req ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = StudioAmber.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, StudioAmber.copy(alpha = 0.5f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Approval needed (${req.kind})", style = MaterialTheme.typography.labelMedium, color = StudioAmber)
+                                Text(req.detail, style = MaterialTheme.typography.bodySmall)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(onClick = { onAnswerHayulaApproval(false) }) { Text("Deny") }
+                                    Button(onClick = { onAnswerHayulaApproval(true) }) { Text("Approve") }
+                                }
+                            }
+                        }
+                    }
                     OutlinedTextField(
                         value = task,
                         onValueChange = { task = it },
@@ -472,7 +496,7 @@ fun UtaScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("3. Incoming UTA Requests (${uiState.utaLogs.size})", style = MaterialTheme.typography.titleMedium)
+                        Text("4. Incoming Provider Requests (${uiState.utaLogs.size})", style = MaterialTheme.typography.titleMedium)
                         if (uiState.utaLogs.isNotEmpty()) {
                             TextButton(onClick = onClearLogs) { Text("Clear") }
                         }

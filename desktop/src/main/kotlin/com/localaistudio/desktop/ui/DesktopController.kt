@@ -36,7 +36,9 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 import com.localaistudio.desktop.uta.HayulaAgentClient
+import com.localaistudio.desktop.uta.HayulaApprovalRequest
 import com.localaistudio.desktop.uta.HayulaSnapshot
+import com.localaistudio.desktop.uta.extractHayulaUrlAndToken
 import com.localaistudio.desktop.uta.UtaAgentClient
 import com.localaistudio.desktop.uta.UtaDaemonSnapshot
 import com.localaistudio.desktop.uta.UtaLocalServer
@@ -47,7 +49,8 @@ enum class DesktopSection { WORKBENCH, MODELS, UTA }
 
 enum class WorkbenchBackend(val label: String) {
     LOCAL_GGUF("Local GGUF"),
-    UTA_AGENT("UTA Agent (:8765)")
+    UTA_AGENT("UTA Agent (:8765)"),
+    HAYULA_AGENT("Hayula Agent (:5050)")
 }
 
 data class DesktopUiState(
@@ -82,6 +85,7 @@ data class DesktopUiState(
     val hayulaRunId: String? = null,
     val hayulaRunning: Boolean = false,
     val hayulaEvents: List<String> = emptyList(),
+    val hayulaPendingApproval: HayulaApprovalRequest? = null,
 ) {
     val activeSession: ChatSession?
         get() = sessions.firstOrNull { it.id == activeSessionId } ?: sessions.firstOrNull()
@@ -205,6 +209,7 @@ class DesktopController(
                 )
             }
             probeUtaDaemon(silent = true)
+            probeHayula()
         }
     }
 
@@ -212,13 +217,16 @@ class DesktopController(
         _uiState.update { it.copy(section = section, hostSpecs = queryHostSpecs(repository.modelsDir)) }
         if (section == DesktopSection.UTA) {
             probeUtaDaemon(silent = true)
+            probeHayula()
         }
     }
 
     fun setWorkbenchBackend(backend: WorkbenchBackend) {
         _uiState.update { it.copy(workbenchBackend = backend) }
-        if (backend == WorkbenchBackend.UTA_AGENT) {
-            probeUtaDaemon(silent = true)
+        when (backend) {
+            WorkbenchBackend.UTA_AGENT -> probeUtaDaemon(silent = true)
+            WorkbenchBackend.HAYULA_AGENT -> probeHayula()
+            WorkbenchBackend.LOCAL_GGUF -> Unit
         }
     }
 
@@ -340,8 +348,15 @@ class DesktopController(
             ?: _uiState.value.arrangedInstalledModels.firstOrNull()?.name
             ?: "local-gguf"
 
-    fun updateHayulaUrl(url: String) = _uiState.update { it.copy(hayulaUrl = url) }
-    fun updateHayulaToken(token: String) = _uiState.update { it.copy(hayulaToken = token) }
+    fun updateHayulaUrl(url: String) {
+        val (cleanUrl, cleanToken) = extractHayulaUrlAndToken(url, _uiState.value.hayulaToken)
+        _uiState.update { it.copy(hayulaUrl = cleanUrl, hayulaToken = cleanToken) }
+    }
+
+    fun updateHayulaToken(token: String) {
+        val (_, cleanToken) = extractHayulaUrlAndToken("", token)
+        _uiState.update { it.copy(hayulaToken = cleanToken) }
+    }
 
     fun probeHayula() {
         scope.launch {
@@ -374,7 +389,7 @@ class DesktopController(
         if (task.isBlank() || _uiState.value.hayulaRunning) return
         hayulaJob = scope.launch {
             val s = _uiState.value
-            _uiState.update { it.copy(hayulaRunning = true, hayulaEvents = listOf("▶ $task")) }
+            _uiState.update { it.copy(hayulaRunning = true, hayulaPendingApproval = null, hayulaEvents = listOf("▶ $task")) }
             val started = hayulaClient.startRun(s.hayulaUrl, s.hayulaToken, task.trim(), plan)
             val runId = started.getOrNull()
             if (runId == null) {
@@ -383,16 +398,45 @@ class DesktopController(
                 return@launch
             }
             _uiState.update { it.copy(hayulaRunId = runId) }
-            hayulaClient.followRun(s.hayulaUrl, s.hayulaToken, runId) { _, summary, _ ->
-                _uiState.update { st -> st.copy(hayulaEvents = (st.hayulaEvents + summary).takeLast(300)) }
+            hayulaClient.followRun(s.hayulaUrl, s.hayulaToken, runId) { type, summary, obj ->
+                val approval = if (type == "approval_request") {
+                    HayulaApprovalRequest(
+                        requestId = obj["request_id"]?.toString()?.trim('"').orEmpty(),
+                        kind = obj["kind"]?.toString()?.trim('"').orEmpty(),
+                        detail = obj["detail"]?.toString()?.trim('"').orEmpty()
+                    )
+                } else null
+                _uiState.update { st ->
+                    st.copy(
+                        hayulaEvents = (st.hayulaEvents + summary).takeLast(300),
+                        hayulaPendingApproval = when (type) {
+                            "approval_request" -> approval
+                            "approval_decision", "run_end" -> null
+                            else -> st.hayulaPendingApproval
+                        }
+                    )
+                }
             }.onFailure { showNotice("Hayula stream ended: ${it.message}") }
-            _uiState.update { it.copy(hayulaRunning = false) }
+            _uiState.update { it.copy(hayulaRunning = false, hayulaPendingApproval = null) }
+        }
+    }
+
+    fun answerHayulaApproval(approve: Boolean) {
+        val s = _uiState.value
+        val runId = s.hayulaRunId ?: return
+        val req = s.hayulaPendingApproval ?: return
+        _uiState.update { it.copy(hayulaPendingApproval = null) }
+        scope.launch {
+            hayulaClient.answerApproval(s.hayulaUrl, s.hayulaToken, runId, req.requestId, approve)
+                .onSuccess { showNotice(if (approve) "Approved Hayula tool call" else "Declined Hayula tool call") }
+                .onFailure { showNotice("Failed to send approval: ${it.message}") }
         }
     }
 
     fun cancelHayulaRun() {
         val s = _uiState.value
         val id = s.hayulaRunId ?: return
+        _uiState.update { it.copy(hayulaPendingApproval = null) }
         scope.launch { hayulaClient.cancelRun(s.hayulaUrl, s.hayulaToken, id) }
     }
 
@@ -511,7 +555,10 @@ class DesktopController(
 
     fun stopGeneration() {
         generationJob?.cancel()
-        _uiState.update { it.copy(isUtaStreaming = false) }
+        if (_uiState.value.workbenchBackend == WorkbenchBackend.HAYULA_AGENT) {
+            cancelHayulaRun()
+        }
+        _uiState.update { it.copy(isUtaStreaming = false, hayulaPendingApproval = null) }
         engine.cancelGeneration()
     }
 
@@ -522,7 +569,8 @@ class DesktopController(
         _uiState.update {
             it.copy(
                 streamingBuffer = "",
-                isUtaStreaming = backend == WorkbenchBackend.UTA_AGENT
+                isUtaStreaming = backend != WorkbenchBackend.LOCAL_GGUF,
+                hayulaPendingApproval = null
             )
         }
 
@@ -531,10 +579,19 @@ class DesktopController(
             var metrics: GenerationMetrics? = null
             var errorMsg: String? = null
 
-            val eventFlow = if (backend == WorkbenchBackend.UTA_AGENT) {
-                utaClient.streamChatViaUta(_uiState.value.utaDaemonUrl, session.messages)
-            } else {
-                engine.generateChat(session.systemInstruction, session.messages, session.settings)
+            val eventFlow = when (backend) {
+                WorkbenchBackend.UTA_AGENT -> utaClient.streamChatViaUta(_uiState.value.utaDaemonUrl, session.messages)
+                WorkbenchBackend.HAYULA_AGENT -> {
+                    val lastUser = session.messages.lastOrNull { it.role == ChatRole.USER }?.content.orEmpty()
+                    hayulaClient.streamTaskAsChat(
+                        rawUrl = _uiState.value.hayulaUrl,
+                        token = _uiState.value.hayulaToken,
+                        prompt = lastUser,
+                        onRunStarted = { id -> _uiState.update { it.copy(hayulaRunId = id) } },
+                        onApproval = { req -> _uiState.update { it.copy(hayulaPendingApproval = req) } }
+                    )
+                }
+                WorkbenchBackend.LOCAL_GGUF -> engine.generateChat(session.systemInstruction, session.messages, session.settings)
             }
 
             try {

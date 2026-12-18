@@ -5,6 +5,7 @@ import Darwin
 enum AppleWorkbenchBackend: String, CaseIterable, Identifiable {
     case localGguf = "Local GGUF"
     case utaAgent = "UTA Agent"
+    case hayulaAgent = "Hayula Agent"
     var id: String { rawValue }
 }
 
@@ -782,19 +783,56 @@ func appleExtractToolCalls(_ raw: String) -> (String, [[String: Any]]) {
 
 // MARK: - Hayula Agents dashboard client
 
+struct HayulaApprovalRequest: Equatable {
+    var requestId: String
+    var kind: String
+    var detail: String
+}
+
 struct HayulaSnapshot: Equatable {
     var reachable: Bool = false
     var baseUrl: String = "http://127.0.0.1:5050"
     var message: String = "Not checked"
     var provider: String = ""
     var model: String = ""
+    var version: String = ""
+}
+
+func extractAppleHayulaUrlAndToken(rawUrl: String, rawToken: String) -> (String, String) {
+    var cleanUrl = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+    var cleanToken = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let idx = cleanUrl.firstIndex(of: "#") {
+        let hash = String(cleanUrl[cleanUrl.index(after: idx)...])
+        cleanUrl = String(cleanUrl[..<idx]).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if cleanToken.isEmpty, let tokRange = hash.range(of: "token=") {
+            cleanToken = String(hash[tokRange.upperBound...]).split(separator: "&").first.map(String.init) ?? ""
+        }
+    }
+    if let tokRange = cleanToken.range(of: "#token=") {
+        cleanToken = String(cleanToken[tokRange.upperBound...]).split(separator: "&").first.map(String.init) ?? ""
+    } else if cleanToken.hasPrefix("token=") {
+        cleanToken = String(cleanToken.dropFirst("token=".count)).split(separator: "&").first.map(String.init) ?? ""
+    }
+    return (cleanUrl, cleanToken)
+}
+
+/// Mutable counters for one streamed Hayula run. Events arrive sequentially from one NDJSON
+/// stream, so a lock is only needed to satisfy Sendable checking.
+private final class HayulaStreamProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _ttftMs: Int64 = 0
+    private var _count = 0
+    private var _emittedText = false
+    var ttftMs: Int64 { get { lock.withLock { _ttftMs } } set { lock.withLock { _ttftMs = newValue } } }
+    var count: Int { get { lock.withLock { _count } } set { lock.withLock { _count = newValue } } }
+    var emittedText: Bool { get { lock.withLock { _emittedText } } set { lock.withLock { _emittedText = newValue } } }
 }
 
 /// Client for `hayula dashboard` (default http://127.0.0.1:5050). Bearer token stays in memory only.
 final class HayulaAgentClient: Sendable {
     func normalize(_ raw: String) throws -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let candidate = (trimmed.isEmpty ? "http://127.0.0.1:5050" : trimmed).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let (urlOnly, _) = extractAppleHayulaUrlAndToken(rawUrl: raw, rawToken: "")
+        let candidate = (urlOnly.isEmpty ? "http://127.0.0.1:5050" : urlOnly).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let withScheme = (candidate.hasPrefix("http://") || candidate.hasPrefix("https://")) ? candidate : "http://\(candidate)"
         if withScheme.hasPrefix("http://") {
             let rest = String(withScheme.dropFirst("http://".count))
@@ -812,7 +850,7 @@ final class HayulaAgentClient: Sendable {
         var req = URLRequest(url: u)
         req.httpMethod = method
         req.timeoutInterval = 10
-        let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let (_, t) = extractAppleHayulaUrlAndToken(rawUrl: "", rawToken: token)
         if !t.isEmpty { req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization") }
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -823,17 +861,30 @@ final class HayulaAgentClient: Sendable {
 
     func probe(rawUrl: String, token: String) async -> HayulaSnapshot {
         do {
-            let base = try normalize(rawUrl)
-            let (_, resp) = try await URLSession.shared.data(for: request("\(base)/api/status", token: token))
+            let (cleanUrl, cleanToken) = extractAppleHayulaUrlAndToken(rawUrl: rawUrl, rawToken: token)
+            let base = try normalize(cleanUrl)
+            let (statusData, resp) = try await URLSession.shared.data(for: request("\(base)/api/status", token: cleanToken))
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if code == 401 || code == 403 { return HayulaSnapshot(reachable: false, baseUrl: base, message: "Hayula rejected the token (HTTP \(code))") }
+            if code == 403 { return HayulaSnapshot(reachable: false, baseUrl: base, message: "Host or token rejected (HTTP 403 — check --host <LAN_IP>)") }
+            if code == 401 { return HayulaSnapshot(reachable: false, baseUrl: base, message: "Hayula rejected the token (HTTP 401)") }
             if !(200..<300).contains(code) { return HayulaSnapshot(reachable: false, baseUrl: base, message: "Hayula returned HTTP \(code)") }
-            var snap = HayulaSnapshot(reachable: true, baseUrl: base, message: "Hayula dashboard online")
-            if let (d, r) = try? await URLSession.shared.data(for: request("\(base)/api/config", token: token)),
+            let statusObj = (try? JSONSerialization.jsonObject(with: statusData)) as? [String: Any] ?? [:]
+            let ver = (statusObj["version"] as? String) ?? ""
+            var snap = HayulaSnapshot(
+                reachable: true,
+                baseUrl: base,
+                message: ver.isEmpty ? "Hayula dashboard online" : "Connected to Hayula v\(ver)",
+                provider: (statusObj["provider"] as? String) ?? "",
+                model: (statusObj["model"] as? String) ?? "",
+                version: ver
+            )
+            if snap.model.isEmpty || snap.provider.isEmpty,
+               let (d, r) = try? await URLSession.shared.data(for: request("\(base)/api/config", token: cleanToken)),
                (r as? HTTPURLResponse)?.statusCode == 200,
                let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
-                snap.provider = (o["provider"] as? String) ?? ""
-                snap.model = (o["model"] as? String) ?? ""
+                let nested = (o["config"] as? [String: Any])?["model"] as? [String: Any]
+                if snap.provider.isEmpty { snap.provider = (nested?["provider"] as? String) ?? (o["provider"] as? String) ?? "" }
+                if snap.model.isEmpty { snap.model = (nested?["model"] as? String) ?? (o["model"] as? String) ?? "" }
             }
             return snap
         } catch {
@@ -842,16 +893,18 @@ final class HayulaAgentClient: Sendable {
     }
 
     func pushProvider(rawUrl: String, token: String, model: String) async throws {
-        let base = try normalize(rawUrl)
-        let (_, resp) = try await URLSession.shared.data(for: request("\(base)/api/config", token: token, method: "POST", body: ["provider": "ollama", "model": model]))
+        let (cleanUrl, cleanToken) = extractAppleHayulaUrlAndToken(rawUrl: rawUrl, rawToken: token)
+        let base = try normalize(cleanUrl)
+        let (_, resp) = try await URLSession.shared.data(for: request("\(base)/api/config", token: cleanToken, method: "POST", body: ["provider": "ollama", "model": model]))
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw NSError(domain: "HayulaAgentClient", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
         }
     }
 
     func startRun(rawUrl: String, token: String, task: String, plan: Bool) async throws -> String {
-        let base = try normalize(rawUrl)
-        let (data, resp) = try await URLSession.shared.data(for: request("\(base)/api/runs", token: token, method: "POST", body: ["task": task, "plan": plan]))
+        let (cleanUrl, cleanToken) = extractAppleHayulaUrlAndToken(rawUrl: rawUrl, rawToken: token)
+        let base = try normalize(cleanUrl)
+        let (data, resp) = try await URLSession.shared.data(for: request("\(base)/api/runs", token: cleanToken, method: "POST", body: ["task": task, "plan": plan]))
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw NSError(domain: "HayulaAgentClient", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
         }
@@ -861,10 +914,16 @@ final class HayulaAgentClient: Sendable {
         return id
     }
 
-    /// Streams NDJSON run events as short human-readable lines.
-    func followRun(rawUrl: String, token: String, runId: String, onEvent: @escaping @Sendable (String) -> Void) async throws {
-        let base = try normalize(rawUrl)
-        var req = try request("\(base)/api/runs/\(runId)/events?after=0&follow=1", token: token)
+    /// Streams NDJSON run events with structured type/object callback until the main run finishes.
+    func followRun(
+        rawUrl: String,
+        token: String,
+        runId: String,
+        onEvent: @escaping @Sendable (String, String, HayulaApprovalRequest?) -> Void
+    ) async throws {
+        let (cleanUrl, cleanToken) = extractAppleHayulaUrlAndToken(rawUrl: rawUrl, rawToken: token)
+        let base = try normalize(cleanUrl)
+        var req = try request("\(base)/api/runs/\(runId)/events?after=0&follow=1", token: cleanToken)
         req.timeoutInterval = 3600
         let (bytes, resp) = try await URLSession.shared.bytes(for: req)
         if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
@@ -875,15 +934,117 @@ final class HayulaAgentClient: Sendable {
             guard !t.isEmpty, let d = t.data(using: .utf8),
                   let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { continue }
             let type = (o["type"] as? String) ?? (o["event"] as? String) ?? "event"
-            let detail = (o["content"] as? String) ?? (o["text"] as? String) ?? (o["message"] as? String)
-                ?? (o["name"] as? String) ?? (o["tool"] as? String) ?? (o["task"] as? String) ?? ""
-            onEvent("[\(type)] \(detail.prefix(400))")
-            if type == "run_end" { break }
+            var approval: HayulaApprovalRequest? = nil
+            let summary: String
+            switch type {
+            case "run_start":
+                summary = "▶ Started: \(((o["task"] as? String) ?? "").prefix(300))"
+            case "model_response":
+                let text = (o["text"] as? String) ?? ""
+                summary = text.isEmpty ? "🤖 Model invoked tool(s)" : "💬 \(text.prefix(400))"
+            case "tool_call":
+                let name = (o["name"] as? String) ?? "tool"
+                summary = "🔧 \(name)"
+            case "tool_result":
+                let ok = (o["ok"] as? Bool) ?? true
+                let preview = (o["preview"] as? String) ?? (o["content"] as? String) ?? ""
+                summary = "\(ok ? "✓" : "❌") \((o["name"] as? String) ?? "tool"): \(preview.prefix(240))"
+            case "approval_request":
+                let reqId = (o["request_id"] as? String) ?? ""
+                let kind = (o["kind"] as? String) ?? "action"
+                let detail = (o["detail"] as? String) ?? ""
+                approval = HayulaApprovalRequest(requestId: reqId, kind: kind, detail: detail)
+                summary = "⚠ Approval needed [\(kind)]: \(detail.prefix(240))"
+            case "approval_decision":
+                let ok = (o["approved"] as? Bool) ?? false
+                summary = "\(ok ? "✅ Approved" : "🚫 Declined") (\((o["request_id"] as? String) ?? ""))"
+            case "error":
+                let err = (o["error"] as? String) ?? (o["message"] as? String) ?? "error"
+                summary = "❌ Error: \(err.prefix(300))"
+            case "run_end":
+                let status = (o["status"] as? String) ?? "done"
+                let res = (o["result"] as? String) ?? ""
+                summary = "🏁 Finished (\(status)): \(res.prefix(300))"
+            default:
+                let detail = (o["text"] as? String) ?? (o["detail"] as? String) ?? (o["result"] as? String) ?? (o["content"] as? String) ?? (o["message"] as? String) ?? ""
+                summary = "[\(type)] \(detail.prefix(300))"
+            }
+            onEvent(type, summary, approval)
+            let agent = o["agent"] as? String
+            if type == "run_end" && (agent == nil || agent == "main") { break }
+        }
+    }
+
+    func streamTaskAsChat(
+        rawUrl: String,
+        token: String,
+        prompt: String,
+        plan: Bool = false,
+        onRunStarted: @escaping @Sendable (String) -> Void,
+        onApproval: @escaping @Sendable (HayulaApprovalRequest?) -> Void
+    ) -> AsyncStream<AppleGenerationEvent> {
+        AsyncStream { continuation in
+            let task = Task {
+                let startMs = Int64(Date().timeIntervalSince1970 * 1000)
+                let progress = HayulaStreamProgress()
+                do {
+                    let runId = try await startRun(rawUrl: rawUrl, token: token, task: prompt, plan: plan)
+                    onRunStarted(runId)
+                    try await followRun(rawUrl: rawUrl, token: token, runId: runId) { type, summary, approval in
+                        if type == "approval_request" { onApproval(approval) }
+                        if type == "approval_decision" { onApproval(nil) }
+                        let piece: String?
+                        switch type {
+                        case "tool_call": piece = "\n> \(summary)\n"
+                        case "approval_request": piece = "\n> \(summary) — use the Approve / Deny banner.\n"
+                        case "model_response":
+                            if summary.hasPrefix("💬 ") {
+                                let clean = String(summary.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                                piece = progress.emittedText ? "\n\n\(clean)" : clean
+                                progress.emittedText = true
+                            } else { piece = nil }
+                        case "run_end":
+                            if !progress.emittedText && summary.contains("): ") {
+                                let after = summary.components(separatedBy: "): ").dropFirst().joined(separator: "): ")
+                                piece = after.isEmpty ? nil : after
+                                progress.emittedText = piece != nil
+                            } else { piece = nil }
+                        default: piece = nil
+                        }
+                        if let piece, !piece.isEmpty {
+                            if progress.count == 0 { progress.ttftMs = Int64(Date().timeIntervalSince1970 * 1000) - startMs }
+                            progress.count += 1
+                            continuation.yield(.token(piece))
+                        }
+                    }
+                    onApproval(nil)
+                    let totalMs = Int64(Date().timeIntervalSince1970 * 1000) - startMs
+                    continuation.yield(.completed(GenerationMetrics(promptTokens: 0, generatedTokens: progress.count, ttftMs: progress.ttftMs, totalMs: totalMs)))
+                } catch is CancellationError {
+                    onApproval(nil)
+                } catch {
+                    onApproval(nil)
+                    continuation.yield(.failed("Hayula error: \(error.localizedDescription)"))
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    func answerApproval(rawUrl: String, token: String, runId: String, requestId: String, approve: Bool) async throws {
+        let (cleanUrl, cleanToken) = extractAppleHayulaUrlAndToken(rawUrl: rawUrl, rawToken: token)
+        let base = try normalize(cleanUrl)
+        let (_, resp) = try await URLSession.shared.data(for: request("\(base)/api/runs/\(runId)/approvals/\(requestId)", token: cleanToken, method: "POST", body: ["approve": approve]))
+        if let http = resp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw NSError(domain: "HayulaAgentClient", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"])
         }
     }
 
     func cancelRun(rawUrl: String, token: String, runId: String) async {
-        guard let base = try? normalize(rawUrl), let req = try? request("\(base)/api/runs/\(runId)/cancel", token: token, method: "POST", body: [:]) else { return }
+        let (cleanUrl, cleanToken) = extractAppleHayulaUrlAndToken(rawUrl: rawUrl, rawToken: token)
+        guard let base = try? normalize(cleanUrl),
+              let req = try? request("\(base)/api/runs/\(runId)/cancel", token: cleanToken, method: "POST", body: [:]) else { return }
         _ = try? await URLSession.shared.data(for: req)
     }
 

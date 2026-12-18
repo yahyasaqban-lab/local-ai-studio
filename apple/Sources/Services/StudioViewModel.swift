@@ -36,6 +36,7 @@ final class StudioViewModel: ObservableObject {
     @Published var hayulaRunId: String?
     @Published var hayulaRunning: Bool = false
     @Published var hayulaEvents: [String] = []
+    @Published var hayulaPendingApproval: HayulaApprovalRequest?
 
     let deviceSpecs = AppleDeviceSpecs.current()
     let store: StudioStore
@@ -329,13 +330,21 @@ final class StudioViewModel: ObservableObject {
     func stopGeneration() {
         generationTask?.cancel()
         engine.cancelGeneration()
+        if workbenchBackend == .hayulaAgent && isUtaStreaming { cancelHayulaRun() }
         if isUtaStreaming { isUtaStreaming = false }
+        hayulaPendingApproval = nil
     }
 
     private func runAssistantTurn() {
-        if workbenchBackend == .utaAgent {
+        switch workbenchBackend {
+        case .utaAgent:
             runUtaAgentTurn()
             return
+        case .hayulaAgent:
+            runHayulaAgentTurn()
+            return
+        case .localGguf:
+            break
         }
         guard let session = activeSession,
               case let .ready(model, info) = engineState else { return }
@@ -417,6 +426,59 @@ final class StudioViewModel: ObservableObject {
         }
     }
 
+    /// Sends the latest user message to the Hayula dashboard as a task and streams the
+    /// run's model responses back into the Workbench transcript.
+    private func runHayulaAgentTurn() {
+        guard let session = activeSession else { return }
+        let prompt = session.messages.last(where: { $0.role == .user })?.content ?? ""
+        guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if hayulaToken.isEmpty {
+            showNotice("Paste the Hayula dashboard token in the Agents Hub first.")
+            return
+        }
+        generationTask?.cancel()
+        streamingBuffer = ""
+        hayulaPendingApproval = nil
+        isUtaStreaming = true
+        let url = hayulaUrl, token = hayulaToken
+        generationTask = Task {
+            var accumulated = ""
+            var finalMetrics: GenerationMetrics?
+            var errorMsg: String?
+            let stream = hayulaClient.streamTaskAsChat(
+                rawUrl: url,
+                token: token,
+                prompt: prompt,
+                onRunStarted: { [weak self] id in
+                    Task { @MainActor in self?.hayulaRunId = id }
+                },
+                onApproval: { [weak self] req in
+                    Task { @MainActor in self?.hayulaPendingApproval = req }
+                }
+            )
+            for await event in stream {
+                switch event {
+                case let .token(piece):
+                    accumulated += piece
+                    streamingBuffer = accumulated
+                case let .completed(metrics): finalMetrics = metrics
+                case let .failed(msg): errorMsg = msg
+                }
+            }
+            let trimmed = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                mutateActiveSession { s in
+                    s.messages.append(ChatMessage(role: .assistant, content: trimmed, metrics: finalMetrics))
+                    s.updatedAt = Date()
+                }
+            }
+            streamingBuffer = ""
+            isUtaStreaming = false
+            hayulaPendingApproval = nil
+            if let errorMsg { showNotice(errorMsg) }
+        }
+    }
+
     private func currentModelName() -> String {
         switch engineState {
         case let .ready(m, _), let .generating(m, _): return m.name
@@ -428,6 +490,7 @@ final class StudioViewModel: ObservableObject {
         stopGeneration()
         workbenchBackend = backend
         if backend == .utaAgent { probeUtaDaemon(silent: true) }
+        if backend == .hayulaAgent { probeHayula() }
     }
 
     func startUtaLocalServer(port: Int, allowLan: Bool, bearerToken: String) {
@@ -532,14 +595,32 @@ final class StudioViewModel: ObservableObject {
 
     // MARK: - Hayula Agents network
 
+    /// Accepts a full `http://host:5050/#token=...` dashboard URL and splits the token out.
+    func updateHayulaUrl(_ raw: String) {
+        let (cleanUrl, cleanToken) = extractAppleHayulaUrlAndToken(rawUrl: raw, rawToken: hayulaToken)
+        hayulaUrl = cleanUrl
+        hayulaToken = cleanToken
+    }
+
+    func updateHayulaToken(_ raw: String) {
+        hayulaToken = extractAppleHayulaUrlAndToken(rawUrl: "", rawToken: raw).1
+    }
+
     func probeHayula() {
         let url = hayulaUrl, token = hayulaToken
         Task { hayulaSnapshot = await hayulaClient.probe(rawUrl: url, token: token) }
     }
 
     func linkLocalStudioToHayula() {
-        if !utaServerStatus.isRunning {
-            startUtaLocalServer(port: utaServerStatus.port, allowLan: utaServerStatus.allowLan, bearerToken: utaServerStatus.bearerToken)
+        let host = hayulaUrl
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+            .split(separator: "/").first
+            .flatMap { $0.split(separator: ":").first }
+            .map(String.init) ?? "127.0.0.1"
+        let needsLan = host != "127.0.0.1" && host != "localhost"
+        if !utaServerStatus.isRunning || (needsLan && !utaServerStatus.allowLan) {
+            startUtaLocalServer(port: utaServerStatus.port, allowLan: utaServerStatus.allowLan || needsLan, bearerToken: utaServerStatus.bearerToken)
         }
         let model = currentModelName()
         let base = utaServerStatus.localBaseUrl
@@ -566,25 +647,47 @@ final class StudioViewModel: ObservableObject {
         guard !clean.isEmpty, !hayulaRunning else { return }
         let url = hayulaUrl, token = hayulaToken
         hayulaRunning = true
+        hayulaPendingApproval = nil
         hayulaEvents = ["▶ \(clean)"]
         Task {
             do {
                 let runId = try await hayulaClient.startRun(rawUrl: url, token: token, task: clean, plan: plan)
                 hayulaRunId = runId
-                try await hayulaClient.followRun(rawUrl: url, token: token, runId: runId) { [weak self] line in
+                try await hayulaClient.followRun(rawUrl: url, token: token, runId: runId) { [weak self] type, line, approval in
                     Task { @MainActor in
                         guard let self else { return }
                         self.hayulaEvents = Array((self.hayulaEvents + [line]).suffix(300))
+                        switch type {
+                        case "approval_request": self.hayulaPendingApproval = approval
+                        case "approval_decision", "run_end": self.hayulaPendingApproval = nil
+                        default: break
+                        }
                     }
                 }
             } catch {
                 showNotice("Hayula run failed: \(error.localizedDescription)")
             }
             hayulaRunning = false
+            hayulaPendingApproval = nil
+        }
+    }
+
+    func answerHayulaApproval(_ approve: Bool) {
+        guard let runId = hayulaRunId, let req = hayulaPendingApproval else { return }
+        hayulaPendingApproval = nil
+        let url = hayulaUrl, token = hayulaToken
+        Task {
+            do {
+                try await hayulaClient.answerApproval(rawUrl: url, token: token, runId: runId, requestId: req.requestId, approve: approve)
+                showNotice(approve ? "Approved Hayula tool call" : "Declined Hayula tool call")
+            } catch {
+                showNotice("Failed to send approval: \(error.localizedDescription)")
+            }
         }
     }
 
     func cancelHayulaRun() {
+        hayulaPendingApproval = nil
         guard let id = hayulaRunId else { return }
         let url = hayulaUrl, token = hayulaToken
         Task { await hayulaClient.cancelRun(rawUrl: url, token: token, runId: id) }

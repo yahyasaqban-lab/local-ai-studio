@@ -183,6 +183,7 @@ fun DesktopStudioApp(controller: DesktopController) {
                         onOpenModels = { controller.selectSection(DesktopSection.MODELS) },
                         onOpenUta = { controller.selectSection(DesktopSection.UTA) },
                         onSetBackend = controller::setWorkbenchBackend,
+                        onAnswerHayulaApproval = controller::answerHayulaApproval,
                         onSwitchModel = controller::loadModel,
                         onUnloadModel = controller::unloadModel,
                         onExportMarkdown = {
@@ -277,7 +278,8 @@ private fun LeftSidebar(
                 )
             }
             Spacer(Modifier.height(4.dp))
-            val utaActive = uiState.utaServerStatus.isRunning || uiState.utaDaemonSnapshot.reachable
+            val utaActive = uiState.utaServerStatus.isRunning || uiState.utaDaemonSnapshot.reachable || uiState.hayulaSnapshot.reachable
+            val connectedCount = listOf(uiState.utaDaemonSnapshot.reachable, uiState.hayulaSnapshot.reachable).count { it }
             FilterChip(
                 selected = uiState.section == DesktopSection.UTA,
                 onClick = { onSelectSection(DesktopSection.UTA) },
@@ -292,13 +294,13 @@ private fun LeftSidebar(
                 label = {
                     Text(
                         when {
-                            uiState.utaServerStatus.isRunning && uiState.utaDaemonSnapshot.reachable ->
-                                "UTA Hub • Linked (:${uiState.utaServerStatus.port})"
+                            uiState.utaServerStatus.isRunning && connectedCount > 0 ->
+                                "Agents Hub • $connectedCount Live (:${uiState.utaServerStatus.port})"
                             uiState.utaServerStatus.isRunning ->
-                                "UTA Hub • Serving :${uiState.utaServerStatus.port}"
-                            uiState.utaDaemonSnapshot.reachable ->
-                                "UTA Hub • Agent Online"
-                            else -> "UTA v7.1 Integration"
+                                "Agents Hub • Serving :${uiState.utaServerStatus.port}"
+                            connectedCount > 0 ->
+                                "Agents Hub • $connectedCount Online"
+                            else -> "Agents Hub (UTA + Hayula)"
                         },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -377,6 +379,7 @@ private fun DesktopWorkbenchPane(
     onOpenModels: () -> Unit,
     onOpenUta: () -> Unit,
     onSetBackend: (WorkbenchBackend) -> Unit,
+    onAnswerHayulaApproval: (Boolean) -> Unit,
     onSwitchModel: (LocalModel) -> Unit,
     onUnloadModel: () -> Unit,
     onExportMarkdown: () -> Unit,
@@ -391,7 +394,9 @@ private fun DesktopWorkbenchPane(
     var modelMenuOpen by remember { mutableStateOf(false) }
 
     val isUtaMode = uiState.workbenchBackend == WorkbenchBackend.UTA_AGENT
-    val isReady = if (isUtaMode) true else engineState is EngineState.Ready
+    val isHayulaMode = uiState.workbenchBackend == WorkbenchBackend.HAYULA_AGENT
+    val isAgentMode = isUtaMode || isHayulaMode
+    val isReady = if (isAgentMode) true else engineState is EngineState.Ready
     val isGenerating = (engineState is EngineState.Generating) || uiState.isUtaStreaming
     val loadedModel = when (engineState) {
         is EngineState.Ready -> engineState.model
@@ -426,7 +431,7 @@ private fun DesktopWorkbenchPane(
                     )
 
                     FilterChip(
-                        selected = !isUtaMode,
+                        selected = !isAgentMode,
                         onClick = { onSetBackend(WorkbenchBackend.LOCAL_GGUF) },
                         label = { Text("Local GGUF", style = MaterialTheme.typography.labelSmall) }
                     )
@@ -435,14 +440,24 @@ private fun DesktopWorkbenchPane(
                         onClick = { onSetBackend(WorkbenchBackend.UTA_AGENT) },
                         label = {
                             Text(
-                                if (uiState.utaDaemonSnapshot.reachable) "UTA Agent • Online" else "UTA Agent (:8765)",
+                                if (uiState.utaDaemonSnapshot.reachable) "UTA • Online" else "UTA (:8765)",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    )
+                    FilterChip(
+                        selected = isHayulaMode,
+                        onClick = { onSetBackend(WorkbenchBackend.HAYULA_AGENT) },
+                        label = {
+                            Text(
+                                if (uiState.hayulaSnapshot.reachable) "Hayula • Online" else "Hayula (:5050)",
                                 style = MaterialTheme.typography.labelSmall
                             )
                         }
                     )
 
                     // Quick Model Switcher Dropdown ("Change model" directly in Workbench)
-                    if (!isUtaMode) {
+                    if (!isAgentMode) {
                         Box {
                             OutlinedButton(
                                 onClick = { modelMenuOpen = true },
@@ -565,6 +580,39 @@ private fun DesktopWorkbenchPane(
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
+        // Inline approval banner when Hayula pauses for tool permission
+        uiState.hayulaPendingApproval?.let { req ->
+            Surface(
+                color = StudioAmber.copy(alpha = 0.14f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            "Hayula Approval Required (${req.kind.ifBlank { "tool" }})",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = StudioAmber
+                        )
+                        Text(
+                            req.detail,
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { onAnswerHayulaApproval(false) }) { Text("Deny") }
+                        Button(onClick = { onAnswerHayulaApproval(true) }) { Text("Approve") }
+                    }
+                }
+            }
+            HorizontalDivider(color = StudioAmber.copy(alpha = 0.4f))
+        }
+
         // Messages
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (session.messages.isEmpty() && !isGenerating) {
@@ -576,7 +624,11 @@ private fun DesktopWorkbenchPane(
                     Icon(Icons.Rounded.AutoAwesome, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(44.dp))
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        if (isUtaMode) "UTA v7.1 Coding Agent Workbench" else "Local AI Studio Workbench",
+                        when {
+                            isUtaMode -> "UTA v7.1 Coding Agent Workbench"
+                            isHayulaMode -> "Hayula Agents Workbench"
+                            else -> "Local AI Studio Workbench"
+                        },
                         style = MaterialTheme.typography.titleLarge
                     )
                     Spacer(Modifier.height(6.dp))
@@ -585,7 +637,7 @@ private fun DesktopWorkbenchPane(
                             if (uiState.utaDaemonSnapshot.reachable)
                                 "Connected to Uta v${uiState.utaDaemonSnapshot.version} (${uiState.utaDaemonSnapshot.activeProvider}/${uiState.utaDaemonSnapshot.activeModel}) in ${uiState.utaDaemonSnapshot.cwd}."
                             else
-                                "Start 'uta api' or 'uta web' on ${uiState.utaDaemonUrl}, or open UTA Hub to link Local AI Studio as Uta's local LLM provider.",
+                                "Start 'uta api' or 'uta web' on ${uiState.utaDaemonUrl}, or open Agents Hub to link Local AI Studio as Uta's local LLM provider.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -593,7 +645,22 @@ private fun DesktopWorkbenchPane(
                         OutlinedButton(onClick = onOpenUta) {
                             Icon(Icons.Rounded.Code, null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Open UTA v7.1 Integration Hub")
+                            Text("Open Agents Hub")
+                        }
+                    } else if (isHayulaMode) {
+                        Text(
+                            if (uiState.hayulaSnapshot.reachable)
+                                "Connected to Hayula ${uiState.hayulaSnapshot.version.ifBlank { "dashboard" }} (${uiState.hayulaSnapshot.provider}/${uiState.hayulaSnapshot.model}). Send an Arabic or English task below."
+                            else
+                                "Run `hayula dashboard`, paste its `#token=` URL into Agents Hub, and link Local AI Studio as its provider.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        OutlinedButton(onClick = onOpenUta) {
+                            Icon(Icons.Rounded.Code, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Configure Hayula in Agents Hub")
                         }
                     } else if (!isReady) {
                         Text(
@@ -688,6 +755,8 @@ private fun DesktopWorkbenchPane(
                                         CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp)
                                         Text(
                                             when {
+                                                isHayulaMode && uiState.streamingBuffer.isEmpty() -> "HAYULA • STARTING TASK..."
+                                                isHayulaMode -> "HAYULA • EXECUTING TOOLS..."
                                                 isUtaMode && uiState.streamingBuffer.isEmpty() -> "UTA AGENT • RUNNING TOOLS..."
                                                 isUtaMode -> "UTA AGENT • STREAMING..."
                                                 uiState.streamingBuffer.isEmpty() -> "MODEL • PREFILLING..."
@@ -738,6 +807,7 @@ private fun DesktopWorkbenchPane(
                     placeholder = {
                         Text(
                             when {
+                                isHayulaMode -> "Assign an autonomous task to Hayula (Arabic or English)... (${if (isMacOs()) "⌘+Enter" else "Ctrl+Enter"} to run)"
                                 isUtaMode -> "Ask UTA Agent to inspect files, run bash/git, or edit code... (${if (isMacOs()) "⌘+Enter" else "Ctrl+Enter"} to run)"
                                 isReady -> "Type a prompt... (${if (isMacOs()) "⌘+Enter" else "Ctrl+Enter"} to run)"
                                 else -> "Load a model first to run prompts locally..."
@@ -1318,18 +1388,55 @@ private fun DesktopUtaPane(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text("UTA v7.1 Integration Hub", style = MaterialTheme.typography.headlineSmall)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Agent Network Hub (UTA v7.1 + Hayula Agents)", style = MaterialTheme.typography.headlineSmall)
                     Text(
-                        "Two-way bridge with yahyasaqban-lab/uta — serve local GGUF models to Uta's auto-discovery & drive Uta's 21-tool coding agent.",
+                        "One local GGUF provider server feeding both yahyasaqban-lab/uta and yahyasaqban-lab/hayula-agents.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                OutlinedButton(onClick = { controller.probeUtaDaemon(silent = false) }) {
+                OutlinedButton(onClick = {
+                    controller.probeUtaDaemon(silent = false)
+                    controller.probeHayula()
+                }) {
                     Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Refresh Status")
+                    Text("Refresh Network")
+                }
+            }
+        }
+
+        // Compact topology status strip
+        item {
+            val hs = uiState.hayulaSnapshot
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Provider :${srv.port} ${if (srv.isRunning) "● ON" else "○ OFF"}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (srv.isRunning) StudioTeal else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text("⇄", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        "UTA :8765 ${if (snap.reachable) "● ON" else "○ OFF"}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (snap.reachable) StudioTeal else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text("•", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        "Hayula :5050 ${if (hs.reachable) "● ON" else "○ OFF"}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (hs.reachable) StudioTeal else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }
@@ -1660,7 +1767,7 @@ private fun DesktopUtaPane(
                         }
                     }
                     Text(
-                        "Agent network: the same provider server feeds UTA and Hayula. 'Link' writes ~/hayula-agents/config.yaml (provider/base_url/model only) and updates a running dashboard. Start it with `hayula dashboard`; paste the one-time token it prints.",
+                        "Agent network: the same provider server feeds UTA and Hayula. 'Link' writes ~/hayula-agents/config.yaml (provider/base_url/model only) and updates a running dashboard. Paste the `#token=` URL printed by `hayula dashboard` (for LAN access, pass `--host <YOUR_LAN_IP>` — Hayula validates the Host header).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1668,7 +1775,7 @@ private fun DesktopUtaPane(
                         OutlinedTextField(
                             value = uiState.hayulaUrl,
                             onValueChange = controller::updateHayulaUrl,
-                            label = { Text("Hayula dashboard URL") },
+                            label = { Text("Hayula dashboard URL (or paste full #token= URL)") },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
@@ -1685,6 +1792,37 @@ private fun DesktopUtaPane(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         FilledTonalButton(onClick = controller::probeHayula) { Text("Connect / Probe") }
                         Button(onClick = controller::linkLocalStudioToHayula) { Text("Link Hayula to Local AI Studio") }
+                        OutlinedButton(onClick = {
+                            controller.setWorkbenchBackend(WorkbenchBackend.HAYULA_AGENT)
+                            controller.selectSection(DesktopSection.WORKBENCH)
+                        }) {
+                            Icon(Icons.Rounded.Code, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Open Hayula in Workbench")
+                        }
+                    }
+                    uiState.hayulaPendingApproval?.let { req ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = StudioAmber.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, StudioAmber.copy(alpha = 0.5f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                    Text("Approval needed (${req.kind})", style = MaterialTheme.typography.labelMedium, color = StudioAmber)
+                                    Text(req.detail, style = MaterialTheme.typography.bodySmall)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(onClick = { controller.answerHayulaApproval(false) }) { Text("Deny") }
+                                    Button(onClick = { controller.answerHayulaApproval(true) }) { Text("Approve") }
+                                }
+                            }
+                        }
                     }
                     OutlinedTextField(
                         value = task,

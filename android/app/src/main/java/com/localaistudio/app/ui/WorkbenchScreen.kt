@@ -97,6 +97,7 @@ fun WorkbenchScreen(
     onOpenModels: () -> Unit,
     onOpenUta: () -> Unit,
     onSetBackend: (WorkbenchBackend) -> Unit,
+    onAnswerHayulaApproval: (Boolean) -> Unit = {},
     onOpenRunSettings: () -> Unit
 ) {
     val session = uiState.activeSession ?: return
@@ -109,8 +110,10 @@ fun WorkbenchScreen(
     var editingDraft by remember { mutableStateOf("") }
 
     val isUtaMode = uiState.workbenchBackend == WorkbenchBackend.UTA_AGENT
+    val isHayulaMode = uiState.workbenchBackend == WorkbenchBackend.HAYULA_AGENT
+    val isAgentMode = isUtaMode || isHayulaMode
     val isGenerating = (engineState is EngineState.Generating) || uiState.isUtaStreaming
-    val isReady = if (isUtaMode) true else engineState is EngineState.Ready
+    val isReady = if (isAgentMode) true else engineState is EngineState.Ready
 
     LaunchedEffect(session.messages.size, uiState.streamingBuffer.length) {
         val targetIndex = session.messages.size + if (uiState.streamingBuffer.isNotEmpty() || isGenerating) 1 else 0
@@ -214,26 +217,31 @@ fun WorkbenchScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 FilterChip(
-                    selected = !isUtaMode,
+                    selected = !isAgentMode,
                     onClick = { onSetBackend(WorkbenchBackend.LOCAL_GGUF) },
-                    label = { Text("Local GGUF", style = MaterialTheme.typography.labelSmall) }
+                    label = { Text("Local", style = MaterialTheme.typography.labelSmall) }
                 )
                 FilterChip(
                     selected = isUtaMode,
                     onClick = { onSetBackend(WorkbenchBackend.UTA_AGENT) },
-                    label = { Text("UTA Agent", style = MaterialTheme.typography.labelSmall) }
+                    label = { Text("UTA", style = MaterialTheme.typography.labelSmall) }
                 )
-                if (!isUtaMode) {
+                FilterChip(
+                    selected = isHayulaMode,
+                    onClick = { onSetBackend(WorkbenchBackend.HAYULA_AGENT) },
+                    label = { Text("Hayula", style = MaterialTheme.typography.labelSmall) }
+                )
+                if (!isAgentMode) {
                     ParameterPill("T=${String.format("%.2f", session.settings.temperature)}")
                     ParameterPill("CTX=${session.settings.contextLength / 1024}K")
                 }
             }
-            if (isUtaMode) {
+            if (isAgentMode) {
                 TextButton(
                     onClick = onOpenUta,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                 ) {
-                    Text("UTA Hub →", style = MaterialTheme.typography.labelMedium)
+                    Text("Hub →", style = MaterialTheme.typography.labelMedium)
                 }
             } else {
                 TextButton(
@@ -248,15 +256,45 @@ fun WorkbenchScreen(
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
+        // Inline Hayula tool approval banner
+        uiState.hayulaPendingApproval?.let { req ->
+            Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("Approval (${req.kind.ifBlank { "tool" }})", style = MaterialTheme.typography.labelMedium)
+                        Text(req.detail, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(onClick = { onAnswerHayulaApproval(false) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                            Text("Deny", style = MaterialTheme.typography.labelSmall)
+                        }
+                        Button(onClick = { onAnswerHayulaApproval(true) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                            Text("Approve", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
+
         // Conversation canvas or empty state
         Box(modifier = Modifier.weight(1f)) {
             if (session.messages.isEmpty() && uiState.streamingBuffer.isEmpty() && !isGenerating) {
                 WorkbenchEmptyState(
                     engineState = engineState,
                     isUtaMode = isUtaMode,
+                    isHayulaMode = isHayulaMode,
                     utaDaemonUrl = uiState.utaDaemonUrl,
+                    hayulaUrl = uiState.hayulaUrl,
                     hasInstalledModels = uiState.installedModels.isNotEmpty(),
-                    onOpenModels = if (isUtaMode) onOpenUta else onOpenModels,
+                    onOpenModels = if (isAgentMode) onOpenUta else onOpenModels,
                     onPickStarter = { prompt ->
                         if (isReady) {
                             onSendMessage(prompt)
@@ -318,6 +356,7 @@ fun WorkbenchScreen(
                     placeholder = {
                         Text(
                             when {
+                                isHayulaMode -> "Assign task to Hayula (Arabic/English)..."
                                 isUtaMode -> "Send task to UTA v7.1 Agent..."
                                 isReady -> "Type a prompt to run locally..."
                                 else -> "Load a local GGUF model to start..."
@@ -410,7 +449,9 @@ private fun ParameterPill(text: String) {
 private fun WorkbenchEmptyState(
     engineState: EngineState,
     isUtaMode: Boolean = false,
+    isHayulaMode: Boolean = false,
     utaDaemonUrl: String = "http://127.0.0.1:8765",
+    hayulaUrl: String = "http://192.168.1.10:5050",
     hasInstalledModels: Boolean,
     onOpenModels: () -> Unit,
     onPickStarter: (String) -> Unit
@@ -430,20 +471,36 @@ private fun WorkbenchEmptyState(
         )
         Spacer(modifier = Modifier.height(12.dp))
         Text(
-            text = if (isUtaMode) "UTA v7.1 Coding Agent" else "On-Device AI Workbench",
+            text = when {
+                isHayulaMode -> "Hayula Autonomous Agent"
+                isUtaMode -> "UTA v7.1 Coding Agent"
+                else -> "On-Device AI Workbench"
+            },
             style = MaterialTheme.typography.titleLarge
         )
         Spacer(modifier = Modifier.height(6.dp))
 
         if (isUtaMode) {
             Text(
-                text = "Connected to UTA Agent mode ($utaDaemonUrl). Send a coding or shell task below, or open UTA Hub to configure.",
+                text = "Connected to UTA Agent mode ($utaDaemonUrl). Send a coding or shell task below, or open Agents Hub to configure.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(modifier = Modifier.height(16.dp))
             OutlinedButton(onClick = onOpenModels) {
-                Text("Open UTA v7.1 Hub")
+                Text("Open Agents Hub")
+            }
+            return@Column
+        }
+        if (isHayulaMode) {
+            Text(
+                text = "Connected to Hayula Agents ($hayulaUrl). Send an Arabic or English task below, or configure the dashboard token in Agents Hub.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            OutlinedButton(onClick = onOpenModels) {
+                Text("Open Agents Hub")
             }
             return@Column
         }

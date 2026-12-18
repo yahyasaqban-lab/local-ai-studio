@@ -141,4 +141,43 @@ class StudioUnitTests {
         val lanAllowed = com.localaistudio.app.uta.UtaServerStatus(port = 3456, allowLan = true, lanIp = "192.168.1.50")
         assertEquals("http://192.168.1.50:3456/v1", lanAllowed.preferredEndpointForUta)
     }
+
+    @Test
+    fun toolCallingHelpers_buildPromptAndExtractOpenAiToolCalls() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val tools = json.parseToJsonElement(
+            """[{"type":"function","function":{"name":"read_file","description":"Reads a file","parameters":{"type":"object"}}}]"""
+        ) as kotlinx.serialization.json.JsonArray
+
+        val prompt = com.localaistudio.app.uta.buildToolPromptSection(tools)
+        assertTrue(prompt.contains("read_file"))
+        assertTrue(prompt.contains("Reads a file"))
+        assertTrue(prompt.contains("<tool_call>"))
+
+        val raw = "Let me check.\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}</tool_call>"
+        val (cleaned, calls) = com.localaistudio.app.uta.extractOpenAiToolCalls(raw, json)
+        assertEquals("Let me check.", cleaned)
+        assertEquals(1, calls.size)
+        val first = calls[0] as kotlinx.serialization.json.JsonObject
+        val fn = first["function"] as kotlinx.serialization.json.JsonObject
+        assertEquals("read_file", (fn["name"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertTrue((fn["arguments"] as kotlinx.serialization.json.JsonPrimitive).content.contains("a.txt"))
+    }
+
+    @Test
+    fun hayulaHelper_extractsUrlAndTokenFromStartupUrl() {
+        val (u1, t1) = com.localaistudio.app.uta.extractHayulaUrlAndToken(
+            "http://127.0.0.1:5050/#token=abc123",
+            ""
+        )
+        assertEquals("http://127.0.0.1:5050", u1)
+        assertEquals("abc123", t1)
+
+        val (u2, t2) = com.localaistudio.app.uta.extractHayulaUrlAndToken(
+            "http://192.168.1.25:5050/",
+            "http://192.168.1.25:5050/#token=xyz789&foo=1"
+        )
+        assertEquals("http://192.168.1.25:5050/", u2)
+        assertEquals("http://192.168.1.25:5050/#token=xyz789&foo=1".substringAfter("#token=").substringBefore("&"), t2)
+    }
 }

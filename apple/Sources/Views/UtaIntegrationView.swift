@@ -100,13 +100,28 @@ struct UtaIntegrationView: View {
     private var hayulaSection: some View {
         Section("3. Hayula Agents (:5050)") {
             let hs = viewModel.hayulaSnapshot
-            Text(hs.reachable ? "Connected" : "Offline: \(hs.message)")
+            Text(hs.reachable
+                 ? hs.message + (hs.model.isEmpty ? "" : " • \(hs.provider) / \(hs.model)")
+                 : "Offline: \(hs.message)")
                 .foregroundStyle(hs.reachable ? .green : .secondary)
-            TextField("Hayula dashboard URL", text: $viewModel.hayulaUrl)
-            SecureField("Dashboard token (printed by `hayula dashboard`)", text: $viewModel.hayulaToken)
+            TextField("Hayula dashboard URL (or full #token= URL)", text: Binding(
+                get: { viewModel.hayulaUrl },
+                set: { viewModel.updateHayulaUrl($0) }
+            ))
+            SecureField("Dashboard token (printed by `hayula dashboard`)", text: Binding(
+                get: { viewModel.hayulaToken },
+                set: { viewModel.updateHayulaToken($0) }
+            ))
             HStack {
                 Button("Probe") { viewModel.probeHayula() }
                 Button("Link Hayula to Local AI Studio") { viewModel.linkLocalStudioToHayula() }
+                Button("Chat with Hayula in Workbench") {
+                    viewModel.setWorkbenchBackend(.hayulaAgent)
+                    onOpenWorkbench()
+                }
+            }
+            if let req = viewModel.hayulaPendingApproval {
+                HayulaApprovalBanner(request: req) { viewModel.answerHayulaApproval($0) }
             }
             TextField("Task for Hayula (Arabic or English)", text: $hayulaTask, axis: .vertical)
                 .lineLimit(2...5)
@@ -122,7 +137,7 @@ struct UtaIntegrationView: View {
                 Text(viewModel.hayulaEvents.suffix(40).joined(separator: "\n"))
                     .font(.system(.caption, design: .monospaced)).textSelection(.enabled)
             }
-            Text("iOS/iPad: run `hayula dashboard --host 0.0.0.0` on your computer and use its LAN URL.")
+            Text("iOS/iPad: run `hayula dashboard --host <MAC_LAN_IP>` on your computer (not 0.0.0.0 — Hayula checks the Host header), then paste its `#token=` URL here.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
