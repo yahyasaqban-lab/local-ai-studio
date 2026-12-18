@@ -1,4 +1,5 @@
 package com.localaistudio.desktop.data
+import com.localaistudio.agents.GenerationMetrics
 
 import com.sun.management.OperatingSystemMXBean
 import kotlinx.serialization.Serializable
@@ -59,20 +60,6 @@ object BuiltInGrammars {
     val YES_NO_GBNF: String = """
         root ::= ("yes" | "no")
     """.trimIndent()
-}
-
-@Serializable
-data class GenerationMetrics(
-    val promptTokens: Int = 0,
-    val generatedTokens: Int = 0,
-    val ttftMs: Long = 0,
-    val totalMs: Long = 0
-) {
-    val tokensPerSecond: Float
-        get() {
-            val decodeMs = (totalMs - ttftMs).coerceAtLeast(1L)
-            return if (generatedTokens > 0) (generatedTokens * 1000f) / decodeMs else 0f
-        }
 }
 
 @Serializable

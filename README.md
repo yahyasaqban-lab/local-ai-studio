@@ -11,6 +11,8 @@ A **Google AI Studio–inspired** multi-platform local LLM workbench for **Andro
 | **macOS (Native)** | [`apple/`](apple/) | Universal SwiftUI (`NavigationSplitView` + Inspector) | **Apple Metal GPU** |
 | **Windows & macOS Desktop** | [`desktop/`](desktop/) | Kotlin + Compose Multiplatform Desktop (3-pane Workbench) + JNI | **Metal GPU (macOS)** / CPU (Windows) |
 
+Android and desktop share one Kotlin module, [`shared/agents`](shared/agents/), included by both Gradle builds as a composite build. It holds the Hayula Agents client, OpenAI tool-call handling, LAN/host safety checks and the streaming event types, so a fix there lands on both platforms at once.
+
 ## Shared Core Features Across Every Platform
 
 - **AI Studio Workbench**: Collapsible System Instructions with presets, multi-turn streaming chat, Markdown & fenced code block rendering, Stop button (aborts even during prompt prefill), Regenerate, and live telemetry (`tok/s`, TTFT ms, input/output token counts).
@@ -102,10 +104,22 @@ xcodegen generate
 open LocalAIStudio.xcodeproj
 ```
 
+### Running the tests
+```bash
+cd android && ./gradlew :agents:test testDebugUnitTest   # shared module + Android unit tests
+cd desktop && ./gradlew test                             # desktop unit tests
+KEYRING_IT=1 ./gradlew test                              # also round-trips a value through the real OS keyring
+
+cd apple && xcodegen generate && \
+  xcodebuild -project LocalAIStudio.xcodeproj -scheme LocalAIStudio -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO test
+```
+The Hayula client is tested against a fake dashboard (OkHttp `MockWebServer` in Kotlin, a `URLProtocol` stub in Swift), so no running Hayula is needed.
+
 ## Automated Cloud Builds (GitHub Actions)
 
 Every push to `main` runs [`.github/workflows/build-all.yml`](.github/workflows/build-all.yml), automatically building and uploading:
 - **Android**: `LocalAIStudio-Android-APK` (`app-debug.apk`)
 - **macOS**: `LocalAIStudio-macOS-DMG` (`.dmg` with embedded Metal shaders)
 - **Windows**: `LocalAIStudio-Windows-MSI` (`.msi` installer)
-- **Apple SwiftUI**: Verifies both **iPhone/iPad (iOS Simulator)** and **macOS** builds via `xcodebuild`.
+- **Apple SwiftUI**: Runs the XCTest suite on macOS and verifies both **iPhone/iPad (iOS Simulator)** and **macOS** builds via `xcodebuild`.
+- **Tests**: Shared module, Android, desktop (macOS + Windows) and Apple unit tests run on every push.

@@ -1,7 +1,8 @@
 package com.localaistudio.app.engine
+import com.localaistudio.agents.GenerationEvent
 
 import com.localaistudio.app.data.ChatMessage
-import com.localaistudio.app.data.GenerationMetrics
+import com.localaistudio.agents.GenerationMetrics
 import com.localaistudio.app.data.LocalModel
 import com.localaistudio.app.data.NativeModelInfo
 import com.localaistudio.app.data.RunSettings
@@ -27,12 +28,6 @@ sealed interface EngineState {
     data class Ready(val model: LocalModel, val info: NativeModelInfo) : EngineState
     data class Generating(val model: LocalModel, val info: NativeModelInfo) : EngineState
     data class Error(val message: String) : EngineState
-}
-
-sealed interface GenerationEvent {
-    data class Token(val text: String) : GenerationEvent
-    data class Completed(val metrics: GenerationMetrics) : GenerationEvent
-    data class Failed(val message: String) : GenerationEvent
 }
 
 class LlamaEngine {

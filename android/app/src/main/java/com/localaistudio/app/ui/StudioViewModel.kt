@@ -20,7 +20,7 @@ import com.localaistudio.app.data.ModelSortOrder
 import com.localaistudio.app.data.RunSettings
 import com.localaistudio.app.data.StudioRepository
 import com.localaistudio.app.engine.EngineState
-import com.localaistudio.app.engine.GenerationEvent
+import com.localaistudio.agents.GenerationEvent
 import com.localaistudio.app.engine.LlamaEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -35,11 +35,11 @@ import kotlinx.coroutines.launch
 
 import com.localaistudio.app.data.AgentSettings
 import com.localaistudio.app.data.SecretKeys
-import com.localaistudio.app.uta.HayulaAgentClient
-import com.localaistudio.app.uta.HayulaApprovalRequest
-import com.localaistudio.app.uta.HayulaSnapshot
-import com.localaistudio.app.uta.extractHayulaUrlAndToken
-import com.localaistudio.app.uta.parseHayulaApproval
+import com.localaistudio.agents.HayulaAgentClient
+import com.localaistudio.agents.HayulaApprovalRequest
+import com.localaistudio.agents.HayulaSnapshot
+import com.localaistudio.agents.extractHayulaUrlAndToken
+import com.localaistudio.agents.parseHayulaApproval
 import com.localaistudio.app.uta.UtaAgentClient
 import com.localaistudio.app.uta.UtaDaemonSnapshot
 import com.localaistudio.app.uta.UtaLocalServer
@@ -680,7 +680,7 @@ class StudioViewModel(
 
         generationJob = viewModelScope.launch {
             val builder = StringBuilder()
-            var finalMetrics: com.localaistudio.app.data.GenerationMetrics? = null
+            var finalMetrics: com.localaistudio.agents.GenerationMetrics? = null
             var failedMessage: String? = null
 
             val eventFlow = when (backend) {

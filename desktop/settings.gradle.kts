@@ -15,3 +15,6 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "LocalAIStudioDesktop"
+
+// Shared Hayula / tool-calling / network code (see shared/agents)
+includeBuild("../shared/agents")

@@ -22,6 +22,7 @@ apple/.build/
 apple/.swiftpm/
 apple/DerivedData/
 apple/build-macos/
+apple/build-tests/
 apple/Sources/LocalAIStudio.entitlements
 apple/*.xcodeproj/
 apple/*.xcworkspace/

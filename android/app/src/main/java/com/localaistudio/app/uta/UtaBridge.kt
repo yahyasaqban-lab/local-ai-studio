@@ -1,13 +1,17 @@
 package com.localaistudio.app.uta
+import com.localaistudio.agents.buildToolPromptSection
+import com.localaistudio.agents.extractOpenAiToolCalls
+import com.localaistudio.agents.detectLanIpv4
+import com.localaistudio.agents.isLoopbackOrPrivateLanHost
 
 import com.localaistudio.app.data.ChatMessage
 import com.localaistudio.app.data.ChatRole
-import com.localaistudio.app.data.GenerationMetrics
+import com.localaistudio.agents.GenerationMetrics
 import com.localaistudio.app.data.LocalModel
 import com.localaistudio.app.data.RunSettings
 import com.localaistudio.app.data.StructuredOutputMode
 import com.localaistudio.app.engine.EngineState
-import com.localaistudio.app.engine.GenerationEvent
+import com.localaistudio.agents.GenerationEvent
 import com.localaistudio.app.engine.LlamaEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -96,36 +100,6 @@ data class UtaDaemonSnapshot(
     val tools: List<String> = emptyList(),
     val statusMessage: String = "Not checked yet"
 )
-
-fun detectLanIpv4(): String {
-    return try {
-        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "127.0.0.1"
-        for (iface in interfaces) {
-            if (!iface.isUp || iface.isLoopback) continue
-            for (addr in iface.inetAddresses) {
-                if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                    return addr.hostAddress ?: continue
-                }
-            }
-        }
-        "127.0.0.1"
-    } catch (_: Exception) {
-        "127.0.0.1"
-    }
-}
-
-internal fun isLoopbackOrPrivateLanHost(host: String): Boolean {
-    if (host == "localhost" || host == "::1" || host == "[::1]" || host.endsWith(".local")) return true
-    val parts = host.split('.')
-    if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) {
-        val a = parts[0].toInt()
-        val b = parts[1].toInt()
-        if (a == 127 || a == 10) return true
-        if (a == 192 && b == 168) return true
-        if (a == 172 && b in 16..31) return true
-    }
-    return false
-}
 
 /**
  * Embedded OpenAI-compatible HTTP/1.1 + SSE server on Android so Uta v7.1 (in Termux on-device or

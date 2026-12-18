@@ -6,7 +6,7 @@ import com.localaistudio.desktop.data.ChatSession
 import com.localaistudio.desktop.data.CuratedModel
 import com.localaistudio.desktop.data.DesktopRepository
 import com.localaistudio.desktop.data.DownloadTaskState
-import com.localaistudio.desktop.data.GenerationMetrics
+import com.localaistudio.agents.GenerationMetrics
 import com.localaistudio.desktop.data.HfGgufFile
 import com.localaistudio.desktop.data.HfModelRepo
 import com.localaistudio.desktop.data.HostSpecs
@@ -17,7 +17,7 @@ import com.localaistudio.desktop.data.ModelSortOrder
 import com.localaistudio.desktop.data.RunSettings
 import com.localaistudio.desktop.data.queryHostSpecs
 import com.localaistudio.desktop.engine.EngineState
-import com.localaistudio.desktop.engine.GenerationEvent
+import com.localaistudio.agents.GenerationEvent
 import com.localaistudio.desktop.engine.LlamaEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -37,11 +37,11 @@ import java.io.File
 
 import com.localaistudio.desktop.data.AgentSettings
 import com.localaistudio.desktop.data.SecretKeys
-import com.localaistudio.desktop.uta.HayulaAgentClient
-import com.localaistudio.desktop.uta.HayulaApprovalRequest
-import com.localaistudio.desktop.uta.HayulaSnapshot
-import com.localaistudio.desktop.uta.extractHayulaUrlAndToken
-import com.localaistudio.desktop.uta.parseHayulaApproval
+import com.localaistudio.agents.HayulaAgentClient
+import com.localaistudio.agents.HayulaApprovalRequest
+import com.localaistudio.agents.HayulaSnapshot
+import com.localaistudio.agents.extractHayulaUrlAndToken
+import com.localaistudio.agents.parseHayulaApproval
 import com.localaistudio.desktop.uta.UtaAgentClient
 import com.localaistudio.desktop.uta.UtaDaemonSnapshot
 import com.localaistudio.desktop.uta.UtaLocalServer

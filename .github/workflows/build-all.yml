@@ -28,9 +28,9 @@ jobs:
       - name: Clone llama.cpp v1.1.1
         run: git clone --depth 1 --branch v1.1.1 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
 
-      - name: Test & Assemble Debug APK
+      - name: Test & Assemble Debug APK (+ shared agents module tests)
         working-directory: android
-        run: ./gradlew testDebugUnitTest assembleDebug --stacktrace
+        run: ./gradlew :agents:test testDebugUnitTest assembleDebug --stacktrace
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
@@ -59,9 +59,9 @@ jobs:
           mkdir -p desktop/src/main/resources/native/macos
           cp desktop/native/build/libllama_studio.dylib desktop/src/main/resources/native/macos/
 
-      - name: Package macOS DMG
+      - name: Test & Package macOS DMG
         working-directory: desktop
-        run: ./gradlew packageDmg --stacktrace
+        run: ./gradlew test packageDmg --stacktrace
 
       - name: Upload macOS DMG
         uses: actions/upload-artifact@v4
@@ -94,7 +94,7 @@ jobs:
       - name: Package Windows MSI
         working-directory: desktop
         shell: pwsh
-        run: .\gradlew.bat packageMsi --stacktrace
+        run: .\gradlew.bat test packageMsi --stacktrace
 
       - name: Upload Windows MSI
         uses: actions/upload-artifact@v4
@@ -120,6 +120,17 @@ jobs:
       - name: Generate Xcode Project
         working-directory: apple
         run: xcodegen generate
+
+      - name: Run Apple Unit Tests (macOS)
+        working-directory: apple
+        run: |
+          xcodebuild \
+            -project LocalAIStudio.xcodeproj \
+            -scheme LocalAIStudio \
+            -destination 'platform=macOS' \
+            -derivedDataPath build-tests \
+            CODE_SIGNING_ALLOWED=NO \
+            test
 
       - name: Build iOS / iPadOS App (Simulator)
         working-directory: apple

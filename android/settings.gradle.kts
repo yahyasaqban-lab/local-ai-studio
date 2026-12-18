@@ -22,3 +22,6 @@ dependencyResolutionManagement {
 
 rootProject.name = "LocalAIStudio"
 include(":app")
+
+// Shared Hayula / tool-calling / network code (see shared/agents)
+includeBuild("../shared/agents")

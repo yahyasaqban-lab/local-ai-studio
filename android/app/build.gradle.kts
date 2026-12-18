@@ -106,6 +106,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
+    implementation("com.localaistudio:agents")
 
     testImplementation(libs.junit)
     debugImplementation(libs.androidx.ui.tooling)

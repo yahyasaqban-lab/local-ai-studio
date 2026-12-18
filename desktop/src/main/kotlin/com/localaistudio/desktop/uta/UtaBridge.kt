@@ -1,4 +1,8 @@
 package com.localaistudio.desktop.uta
+import com.localaistudio.agents.buildToolPromptSection
+import com.localaistudio.agents.extractOpenAiToolCalls
+import com.localaistudio.agents.detectLanIpv4
+import com.localaistudio.agents.isLoopbackOrPrivateLanHost
 
 import com.localaistudio.desktop.data.ChatMessage
 import com.localaistudio.desktop.data.ChatRole
@@ -6,7 +10,7 @@ import com.localaistudio.desktop.data.LocalModel
 import com.localaistudio.desktop.data.RunSettings
 import com.localaistudio.desktop.data.StructuredOutputMode
 import com.localaistudio.desktop.engine.EngineState
-import com.localaistudio.desktop.engine.GenerationEvent
+import com.localaistudio.agents.GenerationEvent
 import com.localaistudio.desktop.engine.LlamaEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -92,23 +96,6 @@ data class UtaDaemonSnapshot(
     val tools: List<String> = emptyList(),
     val statusMessage: String = "Not checked yet"
 )
-
-fun detectLanIpv4(): String {
-    return try {
-        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "127.0.0.1"
-        for (iface in interfaces) {
-            if (!iface.isUp || iface.isLoopback) continue
-            for (addr in iface.inetAddresses) {
-                if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                    return addr.hostAddress ?: continue
-                }
-            }
-        }
-        "127.0.0.1"
-    } catch (_: Exception) {
-        "127.0.0.1"
-    }
-}
 
 /**
  * Embedded OpenAI-compatible HTTP/1.1 + SSE server designed specifically for Uta v7
@@ -803,7 +790,7 @@ class UtaAgentClient {
                 val totalMs = System.currentTimeMillis() - tStart
                 trySend(
                     GenerationEvent.Completed(
-                        com.localaistudio.desktop.data.GenerationMetrics(
+                        com.localaistudio.agents.GenerationMetrics(
                             promptTokens = 0,
                             generatedTokens = approxTokens,
                             ttftMs = ttft,
@@ -838,15 +825,3 @@ class UtaAgentClient {
     }
 }
 
-internal fun isLoopbackOrPrivateLanHost(host: String): Boolean {
-    if (host == "localhost" || host == "::1" || host == "[::1]" || host.endsWith(".local")) return true
-    val parts = host.split('.')
-    if (parts.size == 4 && parts.all { it.toIntOrNull() in 0..255 }) {
-        val a = parts[0].toInt()
-        val b = parts[1].toInt()
-        if (a == 127 || a == 10) return true
-        if (a == 192 && b == 168) return true
-        if (a == 172 && b in 16..31) return true
-    }
-    return false
-}

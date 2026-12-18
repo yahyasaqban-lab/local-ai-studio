@@ -1,7 +1,5 @@
-package com.localaistudio.desktop.uta
+package com.localaistudio.agents
 
-import com.localaistudio.desktop.data.GenerationMetrics
-import com.localaistudio.desktop.engine.GenerationEvent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -18,7 +16,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -34,11 +31,14 @@ data class HayulaApprovalRequest(
     val reasons: List<String> = emptyList(),
 )
 
+/** Reads a string field, returning null when it is missing, null, or not a JSON primitive. */
+fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
+
 /**
  * Builds an approval request from a Hayula `approval_request` event. Reads JSON string
  * values directly so quotes, escapes and non-ASCII text in `detail` survive intact.
  */
-internal fun parseHayulaApproval(obj: JsonObject): HayulaApprovalRequest {
+fun parseHayulaApproval(obj: JsonObject): HayulaApprovalRequest {
     fun s(k: String) = (obj[k] as? JsonPrimitive)?.contentOrNull
     return HayulaApprovalRequest(
         requestId = s("request_id").orEmpty(),
@@ -64,7 +64,7 @@ data class HayulaSnapshot(
  * Splits a pasted Hayula startup URL (`http://127.0.0.1:5050/#token=abc...`) into `(baseUrl, token)`.
  * Also supports pasting `#token=...` directly into the token field.
  */
-internal fun extractHayulaUrlAndToken(rawUrl: String, rawToken: String): Pair<String, String> {
+fun extractHayulaUrlAndToken(rawUrl: String, rawToken: String): Pair<String, String> {
     var cleanUrl = rawUrl.trim()
     var cleanToken = rawToken.trim()
 
@@ -129,17 +129,19 @@ class HayulaAgentClient {
                         if (c.isSuccessful) json.parseToJsonElement(c.body?.string().orEmpty()).jsonObject else null
                     }
                 }.getOrNull()
-                val nestedModel = cfgRoot?.get("config")?.jsonObject?.get("model")?.jsonObject
-                val version = statusObj?.get("version")?.jsonPrimitive?.contentOrNull.orEmpty()
-                val provider = statusObj?.get("provider")?.jsonPrimitive?.contentOrNull
-                    ?: nestedModel?.get("provider")?.jsonPrimitive?.contentOrNull
-                    ?: cfgRoot?.get("provider")?.jsonPrimitive?.contentOrNull
+                // v3: {"config":{"model":{...}}}; older dashboards: {"model":{...}}
+                val nestedModel = ((cfgRoot?.get("config") as? JsonObject)?.get("model") as? JsonObject)
+                    ?: (cfgRoot?.get("model") as? JsonObject)
+                val version = statusObj?.str("version").orEmpty()
+                val provider = statusObj?.str("provider")
+                    ?: nestedModel?.str("provider")
+                    ?: cfgRoot?.str("provider")
                     .orEmpty()
-                val model = statusObj?.get("model")?.jsonPrimitive?.contentOrNull
-                    ?: nestedModel?.get("model")?.jsonPrimitive?.contentOrNull
-                    ?: cfgRoot?.get("model")?.jsonPrimitive?.contentOrNull
+                val model = statusObj?.str("model")
+                    ?: nestedModel?.str("model")
+                    ?: cfgRoot?.str("model")
                     .orEmpty()
-                val approvalPolicy = statusObj?.get("approval")?.jsonPrimitive?.contentOrNull.orEmpty()
+                val approvalPolicy = statusObj?.str("approval").orEmpty()
                 val msg = if (version.isNotBlank()) "Connected to Hayula v$version" else "Hayula dashboard online"
                 HayulaSnapshot(
                     reachable = true,
@@ -179,7 +181,7 @@ class HayulaAgentClient {
             val body = buildJsonObject { put("task", task); put("plan", plan) }.toString().toRequestBody(media)
             http.newCall(req("$b/api/runs", cleanToken).post(body).build()).execute().use { r ->
                 if (!r.isSuccessful) error("HTTP ${r.code}")
-                json.parseToJsonElement(r.body?.string().orEmpty()).jsonObject["run_id"]?.jsonPrimitive?.contentOrNull
+                json.parseToJsonElement(r.body?.string().orEmpty()).jsonObject.str("run_id")
                     ?: error("no run_id in response")
             }
         }
@@ -202,11 +204,11 @@ class HayulaAgentClient {
                     val line = src.readUtf8Line()?.trim().orEmpty()
                     if (line.isEmpty()) continue
                     val obj = runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull() ?: continue
-                    val type = obj["type"]?.jsonPrimitive?.contentOrNull
-                        ?: obj["event"]?.jsonPrimitive?.contentOrNull
+                    val type = obj.str("type")
+                        ?: obj.str("event")
                         ?: "event"
                     onEvent(type, summarize(type, obj), obj)
-                    val agent = obj["agent"]?.jsonPrimitive?.contentOrNull
+                    val agent = obj.str("agent")
                     if (type == "run_end" && (agent == null || agent == "main")) break
                 }
             }
@@ -248,7 +250,7 @@ class HayulaAgentClient {
             onRunStarted(runId)
 
             val followRes = followRun(rawUrl, token, runId) { type, _, obj ->
-                fun s(k: String) = obj[k]?.jsonPrimitive?.contentOrNull
+                fun s(k: String) = obj.str(k)
                 when (type) {
                     "tool_call" -> {
                         val name = s("name") ?: "tool"
@@ -326,18 +328,18 @@ class HayulaAgentClient {
         }
 
     private fun summarize(type: String, o: JsonObject): String {
-        fun s(k: String) = o[k]?.jsonPrimitive?.contentOrNull
+        fun s(k: String) = o.str(k)
         return when (type) {
             "run_start" -> "▶ Started task: ${s("task").orEmpty().take(300)}"
             "model_response" -> s("text")?.takeIf { it.isNotBlank() }?.let { "💬 ${it.take(400)}" } ?: "🤖 Model invoked tool(s)"
             "tool_call" -> "🔧 ${s("name").orEmpty()}(${o["arguments"]?.toString()?.take(180).orEmpty()})"
             "tool_result" -> {
-                val prefix = if (o["ok"]?.jsonPrimitive?.booleanOrNull == false) "❌" else "✓"
+                val prefix = if ((o["ok"] as? JsonPrimitive)?.booleanOrNull == false) "❌" else "✓"
                 "$prefix ${s("name").orEmpty()}: ${(s("preview") ?: s("content")).orEmpty().take(240)}"
             }
             "approval_request" -> "⚠ Approval needed [${s("kind").orEmpty()}]: ${s("detail").orEmpty().take(240)}"
             "approval_decision" -> {
-                val label = if (o["approved"]?.jsonPrimitive?.booleanOrNull == true) "✅ Approved" else "🚫 Declined"
+                val label = if ((o["approved"] as? JsonPrimitive)?.booleanOrNull == true) "✅ Approved" else "🚫 Declined"
                 "$label (${s("request_id").orEmpty()})"
             }
             "error" -> "❌ Error: ${(s("error") ?: s("message")).orEmpty().take(300)}"

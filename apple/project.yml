@@ -14,6 +14,9 @@ targets:
       - macOS
     sources:
       - path: Sources
+    scheme:
+      testTargets:
+        - LocalAIStudioTests
     settings:
       base:
         PRODUCT_NAME: Local AI Studio
@@ -57,3 +60,23 @@ targets:
         com.apple.security.network.client: true
         com.apple.security.network.server: true
         com.apple.developer.kernel.increased-memory-limit: true
+
+  LocalAIStudioTests:
+    type: bundle.unit-test
+    supportedDestinations:
+      - iOS
+      - macOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: LocalAIStudio
+    settings:
+      base:
+        SWIFT_VERSION: "5.10"
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.localaistudio.apple.tests
+        # The app's PRODUCT_NAME has spaces, so point the test host at it explicitly.
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Local AI Studio.app/Local AI Studio"
+        "TEST_HOST[sdk=macosx*]": "$(BUILT_PRODUCTS_DIR)/Local AI Studio.app/Contents/MacOS/Local AI Studio"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CODE_SIGN_STYLE: Automatic

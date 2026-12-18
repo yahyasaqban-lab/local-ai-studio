@@ -1,4 +1,5 @@
 package com.localaistudio.app.data
+import com.localaistudio.agents.GenerationMetrics
 
 import kotlinx.serialization.Serializable
 import java.util.UUID
@@ -8,24 +9,6 @@ enum class ChatRole(val apiValue: String) {
     SYSTEM("system"),
     USER("user"),
     ASSISTANT("assistant")
-}
-
-@Serializable
-data class GenerationMetrics(
-    val promptTokens: Int = 0,
-    val generatedTokens: Int = 0,
-    val ttftMs: Long = 0,
-    val totalMs: Long = 0
-) {
-    val tokensPerSecond: Float
-        get() {
-            val decodeMs = (totalMs - ttftMs).coerceAtLeast(1L)
-            return if (generatedTokens > 0) {
-                (generatedTokens * 1000f) / decodeMs
-            } else {
-                0f
-            }
-        }
 }
 
 @Serializable

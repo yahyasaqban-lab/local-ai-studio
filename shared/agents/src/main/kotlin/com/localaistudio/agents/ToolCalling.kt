@@ -1,4 +1,4 @@
-package com.localaistudio.desktop.uta
+package com.localaistudio.agents
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -14,7 +14,7 @@ import java.util.UUID
 private val TOOL_CALL_REGEX = Regex("<tool_call>\\s*(.*?)\\s*</tool_call>", RegexOption.DOT_MATCHES_ALL)
 
 /** Describes OpenAI-style `tools` to a plain GGUF model using `<tool_call>` text instructions. */
-internal fun buildToolPromptSection(tools: JsonArray): String {
+fun buildToolPromptSection(tools: JsonArray): String {
     val sb = StringBuilder()
     sb.append("You can call tools. Available tools:\n")
     for (t in tools) {
@@ -39,7 +39,7 @@ internal fun buildToolPromptSection(tools: JsonArray): String {
 }
 
 /** Parses `<tool_call>` blocks out of model output into OpenAI `tool_calls`. Returns (cleanText, calls). */
-internal fun extractOpenAiToolCalls(raw: String, json: Json): Pair<String, JsonArray> {
+fun extractOpenAiToolCalls(raw: String, json: Json): Pair<String, JsonArray> {
     val calls = mutableListOf<JsonObject>()
     for (m in TOOL_CALL_REGEX.findAll(raw)) {
         val obj = runCatching { json.parseToJsonElement(m.groupValues[1]).jsonObject }.getOrNull() ?: continue
