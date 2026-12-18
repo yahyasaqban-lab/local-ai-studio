@@ -49,12 +49,16 @@ class StudioRepository(
 
     suspend fun loadModels(): List<LocalModel> = withContext(Dispatchers.IO) {
         val saved = readJsonOrDefault<List<LocalModel>>(modelsIndexFile) { emptyList() }
-        val existing = saved.filter { File(it.filePath).exists() && File(it.filePath).length() > 0 }
+        val existing = saved
+            .filter { File(it.filePath).exists() && File(it.filePath).length() > 0 }
+            .filterNot { isProjectorFileName(it.fileName) }
+            .map { m -> if (m.mmprojPath != null && !File(m.mmprojPath).exists()) m.copy(mmprojPath = null) else m }
 
         // Discover any .gguf files placed manually into app-private modelsDir
         val knownPaths = existing.map { it.filePath }.toSet()
         val discovered = modelsDir.listFiles()
             ?.filter { it.isFile && it.extension.equals("gguf", ignoreCase = true) && it.absolutePath !in knownPaths }
+            ?.filterNot { isProjectorFileName(it.name) }
             ?.filter { hasValidGgufHeader(it) }
             ?.map { file ->
                 LocalModel(
@@ -88,6 +92,71 @@ class StudioRepository(
         val updated = listOf(model) + current
         saveModels(updated)
         updated
+    }
+
+    /** Folder for images attached to chat messages. */
+    val attachmentsDir: File
+        get() = File(context.filesDir, "attachments").apply { mkdirs() }
+
+    /** Copies a picked image into app storage (up to 20 MB) and returns the saved file. */
+    suspend fun saveAttachment(uri: Uri): File = withContext(Dispatchers.IO) {
+        val mime = context.contentResolver.getType(uri).orEmpty()
+        val ext = when (mime) {
+            "image/png" -> "png"
+            "image/jpeg" -> "jpg"
+            "image/gif" -> "gif"
+            "image/bmp", "image/x-ms-bmp" -> "bmp"
+            else -> throw IOException("Unsupported image type ($mime). Use PNG, JPEG, BMP or GIF.")
+        }
+        val target = File(attachmentsDir, "${java.util.UUID.randomUUID()}.$ext")
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(target).use { output ->
+                val copied = input.copyTo(output)
+                if (copied > 20L * 1024 * 1024) {
+                    target.delete()
+                    throw IOException("Image must be under 20 MB")
+                }
+            }
+        } ?: throw IOException("Unable to open the selected image.")
+        target
+    }
+
+    /** Imports an mmproj GGUF via the file picker and links it to [modelId]. */
+    suspend fun importProjector(modelId: String, uri: Uri): List<LocalModel> = withContext(Dispatchers.IO) {
+        val (displayName, _) = queryDocumentMeta(uri)
+        val safeName = sanitizeModelFileName(displayName).let { if (isProjectorFileName(it)) it else "mmproj-$it" }
+        val target = uniqueTargetFile(modelsDir, safeName)
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(target).use { input.copyTo(it) }
+        } ?: throw IOException("Unable to open the selected file.")
+        if (!hasValidGgufHeader(target)) {
+            target.delete()
+            throw IOException("Not a valid GGUF projector file.")
+        }
+        setModelProjector(modelId, target.absolutePath)
+    }
+
+    /** Links a vision projector to one model. Pass null to remove it. */
+    suspend fun setModelProjector(modelId: String, projectorPath: String?): List<LocalModel> = withContext(Dispatchers.IO) {
+        val updated = loadModels().map { if (it.id == modelId) it.copy(mmprojPath = projectorPath) else it }
+        saveModels(updated)
+        updated
+    }
+
+    /**
+     * After a projector download (which arrives registered like a model), links it to every
+     * installed model from the same repo. Returns how many models were linked.
+     */
+    suspend fun linkDownloadedProjector(projector: LocalModel): Int = withContext(Dispatchers.IO) {
+        var linked = 0
+        val updated = loadModels().map {
+            if (projector.repoId != null && it.repoId == projector.repoId && it.mmprojPath == null) {
+                linked++
+                it.copy(mmprojPath = projector.filePath)
+            } else it
+        }
+        saveModels(updated)
+        linked
     }
 
     suspend fun deleteModel(model: LocalModel): List<LocalModel> = withContext(Dispatchers.IO) {

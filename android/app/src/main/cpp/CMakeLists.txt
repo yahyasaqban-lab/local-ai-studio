@@ -17,6 +17,9 @@ set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_APP OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
+# Multimodal (vision) library: tools/mtmd, built without the rest of the tools
+set(LLAMA_BUILD_MTMD ON CACHE BOOL "" FORCE)
+set(MTMD_VIDEO OFF CACHE BOOL "" FORCE)
 
 # Prefer a locally vendored llama.cpp checkout (monorepo root or android/third_party); otherwise fetch pinned v1.1.1
 set(MONOREPO_LLAMA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../third_party/llama.cpp")
@@ -47,6 +50,7 @@ target_link_libraries(
     llama_studio
     PRIVATE
     llama
+    mtmd
     ${log-lib}
 )
 

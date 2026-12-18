@@ -81,6 +81,10 @@ class LlamaEngine {
 
         nativeHandle = handle
         activeModel = model
+        model.mmprojPath?.takeIf { java.io.File(it).isFile }?.let { projector ->
+            // A projector that fails to load leaves the model usable for text.
+            LlamaNative.nativeLoadProjector(handle, projector, threads.coerceIn(1, 16), false)
+        }
         val infoJson = LlamaNative.nativeGetModelInfoJson(handle)
         activeInfo = runCatching { json.decodeFromString<NativeModelInfo>(infoJson) }
             .getOrDefault(NativeModelInfo())
@@ -129,9 +133,24 @@ class LlamaEngine {
             roleList += "system"
             contentList += systemInstruction.trim()
         }
+        val imageList = mutableListOf<ByteArray>()
+        val marker = if (messages.any { it.images.isNotEmpty() }) LlamaNative.nativeMediaMarker() else ""
+        var missing = 0
         messages.forEach { msg ->
             roleList += msg.role.apiValue
-            contentList += msg.content
+            // One marker per image, ahead of the text, in the order the bytes are passed.
+            val readable = msg.images.mapNotNull { path ->
+                runCatching { java.io.File(path).readBytes() }.getOrNull().also { if (it == null) missing++ }
+            }
+            imageList += readable
+            contentList += if (readable.isEmpty()) msg.content
+            else readable.joinToString("") { "$marker\n" } + msg.content
+        }
+        if (missing > 0) {
+            trySend(GenerationEvent.Failed("$missing attached image(s) are missing from storage."))
+            _state.value = EngineState.Ready(model, activeInfo)
+            close()
+            return@callbackFlow
         }
 
         val utf8Decoder = IncrementalUtf8Decoder()
@@ -176,6 +195,7 @@ class LlamaEngine {
                 handle = handle,
                 roles = roleList.toTypedArray(),
                 contents = contentList.toTypedArray(),
+                images = imageList.toTypedArray(),
                 stopSequences = settings.stopSequences.toTypedArray(),
                 grammarGbnf = settings.resolveGrammarGbnf(),
                 temperature = settings.temperature,

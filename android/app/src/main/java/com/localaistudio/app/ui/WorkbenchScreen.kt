@@ -41,6 +41,10 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.BrokenImage
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -98,8 +102,13 @@ fun WorkbenchScreen(
     onOpenUta: () -> Unit,
     onSetBackend: (WorkbenchBackend) -> Unit,
     onAnswerHayulaApproval: (Boolean) -> Unit = {},
+    onAttachImages: (List<android.net.Uri>) -> Unit = {},
+    onRemoveImage: (String) -> Unit = {},
     onOpenRunSettings: () -> Unit
 ) {
+    val pickImages = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia(8)
+    ) { uris -> if (uris.isNotEmpty()) onAttachImages(uris) }
     val session = uiState.activeSession ?: return
     val listState = rememberLazyListState()
     val clipboard = LocalClipboardManager.current
@@ -337,10 +346,22 @@ fun WorkbenchScreen(
         }
 
         // Bottom prompt composer
+        val canSend = (composerText.isNotBlank() || uiState.pendingImages.isNotEmpty()) && isReady
         Surface(
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 2.dp
         ) {
+          Column {
+            if (uiState.pendingImages.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    uiState.pendingImages.forEach { path ->
+                        AttachmentThumb(path, size = 56.dp, onRemove = { onRemoveImage(path) })
+                    }
+                }
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -348,6 +369,21 @@ fun WorkbenchScreen(
                 verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (!isAgentMode) {
+                    androidx.compose.material3.IconButton(
+                        onClick = {
+                            pickImages.launch(
+                                androidx.activity.result.PickVisualMediaRequest(
+                                    androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly
+                                )
+                            )
+                        },
+                        enabled = !isGenerating,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(Icons.Rounded.Image, contentDescription = "Attach image (vision models)")
+                    }
+                }
                 OutlinedTextField(
                     value = composerText,
                     onValueChange = { composerText = it },
@@ -384,13 +420,14 @@ fun WorkbenchScreen(
                             composerText = ""
                             onSendMessage(toSend)
                         },
-                        enabled = composerText.isNotBlank() && isReady,
+                        enabled = canSend,
                         modifier = Modifier.size(48.dp)
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Run prompt")
                     }
                 }
             }
+          }
         }
     }
 
@@ -638,6 +675,12 @@ private fun TurnCard(
             }
 
             Spacer(modifier = Modifier.height(6.dp))
+            if (message.images.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    message.images.forEach { AttachmentThumb(it, size = 120.dp) }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+            }
             if (isUser) {
                 SelectionContainer {
                     Text(
@@ -697,6 +740,46 @@ private fun StreamingTurnCard(text: String) {
                     content = text,
                     selectable = false
                 )
+            }
+        }
+    }
+}
+
+/** Thumbnail of an attached image, decoded at a reduced size; placeholder if unreadable. */
+@Composable
+internal fun AttachmentThumb(path: String, size: androidx.compose.ui.unit.Dp, onRemove: (() -> Unit)? = null) {
+    val bitmap = androidx.compose.runtime.remember(path) {
+        runCatching {
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(path, bounds)
+            val opts = android.graphics.BitmapFactory.Options().apply {
+                inSampleSize = maxOf(1, maxOf(bounds.outWidth, bounds.outHeight) / 512)
+            }
+            android.graphics.BitmapFactory.decodeFile(path, opts)?.asImageBitmap()
+        }.getOrNull()
+    }
+    Box(modifier = Modifier.size(size)) {
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            if (bitmap != null) {
+                androidx.compose.foundation.Image(
+                    bitmap = bitmap,
+                    contentDescription = "Attached image",
+                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(Icons.Rounded.BrokenImage, contentDescription = "Image missing")
+                }
+            }
+        }
+        if (onRemove != null) {
+            FilledIconButton(onClick = onRemove, modifier = Modifier.align(Alignment.TopEnd).padding(2.dp).size(20.dp)) {
+                Icon(Icons.Rounded.Close, contentDescription = "Remove image", modifier = Modifier.size(12.dp))
             }
         }
     }

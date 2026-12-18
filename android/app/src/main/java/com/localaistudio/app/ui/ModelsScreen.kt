@@ -32,6 +32,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.HideImage
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -113,8 +115,18 @@ fun ModelsScreen(
     onSetRamOverride: (Int?) -> Unit,
     onTogglePin: (String) -> Unit,
     onMoveModel: (String, Int) -> Unit,
-    onRenameModel: (String, String) -> Unit
+    onRenameModel: (String, String) -> Unit,
+    onImportProjector: (LocalModel, Uri) -> Unit = { _, _ -> },
+    onRemoveProjector: (LocalModel) -> Unit = {}
 ) {
+    var projectorTarget by remember { mutableStateOf<LocalModel?>(null) }
+    val projectorPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        val target = projectorTarget
+        if (uri != null && target != null) onImportProjector(target, uri)
+        projectorTarget = null
+    }
     var selectedSubTab by remember { mutableIntStateOf(0) }
     var showTokenDialog by remember { mutableStateOf(false) }
     var tokenDraft by remember(uiState.hfToken) { mutableStateOf(uiState.hfToken) }
@@ -252,6 +264,13 @@ fun ModelsScreen(
                 onLoadModel = onLoadModel,
                 onUnloadModel = onUnloadModel,
                 onDeleteModel = onDeleteModel,
+                onToggleProjector = { m ->
+                    if (m.mmprojPath != null) onRemoveProjector(m)
+                    else {
+                        projectorTarget = m
+                        projectorPicker.launch(arrayOf("*/*"))
+                    }
+                },
                 onTogglePin = onTogglePin,
                 onMoveModel = onMoveModel,
                 onRequestRename = { m ->
@@ -401,6 +420,7 @@ private fun InstalledModelsTab(
     onLoadModel: (LocalModel) -> Unit,
     onUnloadModel: () -> Unit,
     onDeleteModel: (LocalModel) -> Unit,
+    onToggleProjector: (LocalModel) -> Unit,
     onTogglePin: (String) -> Unit,
     onMoveModel: (String, Int) -> Unit,
     onRequestRename: (LocalModel) -> Unit,
@@ -496,6 +516,7 @@ private fun InstalledModelsTab(
                         MetaBadge(formatBytes(model.sizeBytes))
                         model.quantization?.let { MetaBadge(it) }
                         MetaBadge(compat.speedTier)
+                        if (model.mmprojPath != null) MetaBadge("Vision")
                     }
 
                     // Arrange / Pin / Rename action strip
@@ -529,6 +550,14 @@ private fun InstalledModelsTab(
                             }
                             IconButton(onClick = { onRequestRename(model) }, modifier = Modifier.size(32.dp)) {
                                 Icon(Icons.Rounded.Edit, contentDescription = "Rename", modifier = Modifier.size(16.dp))
+                            }
+                            IconButton(onClick = { onToggleProjector(model) }, modifier = Modifier.size(32.dp)) {
+                                Icon(
+                                    if (model.mmprojPath != null) Icons.Rounded.HideImage else Icons.Rounded.Image,
+                                    contentDescription = if (model.mmprojPath != null) "Remove vision projector" else "Attach vision projector (mmproj)",
+                                    tint = if (model.mmprojPath != null) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
                             }
                         }
 
@@ -681,8 +710,8 @@ private fun HuggingFaceSearchTab(
                                     Text(compat.detail, style = MaterialTheme.typography.labelSmall, color = availabilityColor(compat.availability))
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         MetaBadge(formatBytes(file.sizeBytes))
-                                        file.quantization?.let { MetaBadge(it) }
-                                        AvailabilityChip(compat)
+                                        if (file.isProjector) MetaBadge("Vision projector") else file.quantization?.let { MetaBadge(it) }
+                                        if (!file.isProjector) AvailabilityChip(compat)
                                     }
                                 }
                                 IconButton(onClick = { onDownloadFile(file) }) {

@@ -425,6 +425,8 @@ fun StudioApp(viewModel: StudioViewModel) {
                         onOpenUta = { viewModel.selectTab(StudioTab.UTA) },
                         onSetBackend = viewModel::setWorkbenchBackend,
                         onAnswerHayulaApproval = viewModel::answerHayulaApproval,
+                        onAttachImages = viewModel::attachImages,
+                        onRemoveImage = viewModel::removePendingImage,
                         onOpenRunSettings = { showRunSettings = true }
                     )
                     StudioTab.MODELS -> ModelsScreen(
@@ -447,7 +449,9 @@ fun StudioApp(viewModel: StudioViewModel) {
                         onSetRamOverride = viewModel::setRamProfileOverride,
                         onTogglePin = viewModel::togglePinModel,
                         onMoveModel = viewModel::moveModel,
-                        onRenameModel = viewModel::renameModel
+                        onRenameModel = viewModel::renameModel,
+                        onImportProjector = viewModel::importProjector,
+                        onRemoveProjector = viewModel::removeProjector
                     )
                     StudioTab.UTA -> UtaScreen(
                         uiState = uiState,
