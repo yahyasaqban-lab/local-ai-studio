@@ -3,6 +3,7 @@ import SwiftUI
 enum AppleDestination: Hashable {
     case workbench
     case models
+    case uta
 }
 
 struct RootStudioView: View {
@@ -58,6 +59,11 @@ struct RootStudioView: View {
                     } label: {
                         Label("Models (\(viewModel.installedModels.count))", systemImage: "cpu")
                     }
+                    Button {
+                        selectedTab = .uta
+                    } label: {
+                        Label("Agents Hub (UTA + Hayula)", systemImage: "network")
+                    }
                 }
 
                 Section("Prompt Library") {
@@ -98,11 +104,13 @@ struct RootStudioView: View {
                         RunSettingsView(viewModel: viewModel, onDismiss: nil)
                             .inspectorColumnWidth(min: 280, ideal: 310, max: 380)
                     }
+                } else if selectedTab == .uta {
+                    UtaIntegrationView(viewModel: viewModel, onOpenWorkbench: { selectedTab = .workbench })
                 } else {
                     ModelsLibraryView(viewModel: viewModel)
                 }
             }
-            .navigationTitle(selectedTab == .workbench ? (viewModel.activeSession?.title ?? "Workbench") : "Model Library")
+            .navigationTitle(selectedTab == .workbench ? (viewModel.activeSession?.title ?? "Workbench") : (selectedTab == .uta ? "Agents Hub" : "Model Library"))
         }
     }
 
@@ -146,6 +154,15 @@ struct RootStudioView: View {
                 Label("Models", systemImage: "cpu")
             }
             .tag(AppleDestination.models)
+
+            NavigationStack {
+                UtaIntegrationView(viewModel: viewModel, onOpenWorkbench: { selectedTab = .workbench })
+                    .navigationTitle("Agents")
+            }
+            .tabItem {
+                Label("Agents", systemImage: "network")
+            }
+            .tag(AppleDestination.uta)
         }
         .sheet(isPresented: $showSettingsSheet) {
             NavigationStack {

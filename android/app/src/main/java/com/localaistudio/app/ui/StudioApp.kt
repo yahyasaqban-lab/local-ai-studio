@@ -203,17 +203,28 @@ fun StudioApp(viewModel: StudioViewModel) {
                                     text = when (uiState.activeTab) {
                                         StudioTab.WORKBENCH -> uiState.activeSession?.title ?: "Workbench"
                                         StudioTab.MODELS -> "Model Library"
+                                        StudioTab.UTA -> "UTA v7.1 Hub"
                                     },
                                     style = MaterialTheme.typography.titleMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                val subtitle = when (val st = engineState) {
-                                    is EngineState.Idle -> "Tap to select model"
-                                    is EngineState.Loading -> "Loading ${st.model.name}..."
-                                    is EngineState.Ready -> "Active: ${st.model.name}"
-                                    is EngineState.Generating -> "Generating • ${st.model.name}"
-                                    is EngineState.Error -> "Engine error"
+                                val subtitle = when {
+                                    uiState.activeTab == StudioTab.UTA -> {
+                                        if (uiState.utaServerStatus.isRunning) "Serving :${uiState.utaServerStatus.port}"
+                                        else "yahyasaqban-lab/uta bridge"
+                                    }
+                                    uiState.workbenchBackend == WorkbenchBackend.UTA_AGENT && uiState.activeTab == StudioTab.WORKBENCH -> {
+                                        if (uiState.utaDaemonSnapshot.reachable) "UTA Agent • v${uiState.utaDaemonSnapshot.version}"
+                                        else "UTA Agent • ${uiState.utaDaemonUrl}"
+                                    }
+                                    else -> when (val st = engineState) {
+                                        is EngineState.Idle -> "Tap to select model"
+                                        is EngineState.Loading -> "Loading ${st.model.name}..."
+                                        is EngineState.Ready -> "Active: ${st.model.name}"
+                                        is EngineState.Generating -> "Generating • ${st.model.name}"
+                                        is EngineState.Error -> "Engine error"
+                                    }
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
@@ -281,6 +292,7 @@ fun StudioApp(viewModel: StudioViewModel) {
                                             },
                                             onClick = {
                                                 showModelSwitcher = false
+                                                viewModel.setWorkbenchBackend(WorkbenchBackend.LOCAL_GGUF)
                                                 if (!active) viewModel.loadModel(model)
                                             }
                                         )
@@ -371,6 +383,22 @@ fun StudioApp(viewModel: StudioViewModel) {
                         },
                         label = { Text("Models") }
                     )
+                    NavigationBarItem(
+                        selected = uiState.activeTab == StudioTab.UTA,
+                        onClick = { viewModel.selectTab(StudioTab.UTA) },
+                        icon = {
+                            BadgedBox(
+                                badge = {
+                                    if (uiState.utaServerStatus.isRunning || uiState.utaDaemonSnapshot.reachable) {
+                                        Badge(containerColor = StudioTeal)
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Rounded.Code, contentDescription = null)
+                            }
+                        },
+                        label = { Text("UTA") }
+                    )
                 }
             }
         ) { innerPadding ->
@@ -390,6 +418,8 @@ fun StudioApp(viewModel: StudioViewModel) {
                         onRegenerate = viewModel::regenerateLastResponse,
                         onClearSession = viewModel::clearActiveSessionMessages,
                         onOpenModels = { viewModel.selectTab(StudioTab.MODELS) },
+                        onOpenUta = { viewModel.selectTab(StudioTab.UTA) },
+                        onSetBackend = viewModel::setWorkbenchBackend,
                         onOpenRunSettings = { showRunSettings = true }
                     )
                     StudioTab.MODELS -> ModelsScreen(
@@ -413,6 +443,28 @@ fun StudioApp(viewModel: StudioViewModel) {
                         onTogglePin = viewModel::togglePinModel,
                         onMoveModel = viewModel::moveModel,
                         onRenameModel = viewModel::renameModel
+                    )
+                    StudioTab.UTA -> UtaScreen(
+                        uiState = uiState,
+                        engineState = engineState,
+                        onStartServer = viewModel::startUtaLocalServer,
+                        onStopServer = viewModel::stopUtaLocalServer,
+                        onClearLogs = viewModel::clearUtaLogs,
+                        onUpdateDaemonUrl = viewModel::updateUtaDaemonUrl,
+                        onProbeDaemon = { viewModel.probeUtaDaemon(silent = false) },
+                        onLinkToRunningUta = viewModel::linkLocalStudioToRunningUta,
+                        onSetPermissionMode = viewModel::setUtaPermissionMode,
+                        onResetUtaHistory = viewModel::resetUtaAgentHistory,
+                        onOpenUtaInWorkbench = {
+                            viewModel.setWorkbenchBackend(WorkbenchBackend.UTA_AGENT)
+                            viewModel.selectTab(StudioTab.WORKBENCH)
+                        },
+                        onUpdateHayulaUrl = viewModel::updateHayulaUrl,
+                        onUpdateHayulaToken = viewModel::updateHayulaToken,
+                        onProbeHayula = viewModel::probeHayula,
+                        onRunHayula = viewModel::runHayulaTask,
+                        onCancelHayula = viewModel::cancelHayulaRun,
+                        onNotify = viewModel::showNotice
                     )
                 }
             }

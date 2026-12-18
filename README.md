@@ -24,7 +24,29 @@ A **Google AI Studio–inspired** multi-platform local LLM workbench for **Andro
   - Real-time RAM fit indicator (`Fits RAM` / `Tight RAM` / `May OOM`)
 - **Prompt Library & Export**: Persistent local sessions + 1-click export as Markdown or JSON.
 
+## Agent Network: UTA v7.1 + Hayula Agents
+
+Every platform has an **Agents Hub** (Desktop: *UTA* tab, Android: *UTA* tab, Apple: *Agents Hub*) that makes Local AI Studio the shared local LLM for a network of agents:
+
+| Node | Role | Default port |
+|---|---|---|
+| Local AI Studio provider server | OpenAI-compatible `/v1/models`, `/v1/chat/completions` (SSE, `response_format: json_object`, `tools` → `tool_calls`) | `8080` (also `1234`, `3456` presets) |
+| [UTA](https://github.com/yahyasaqban-lab/uta) agent daemon | Coding agent (`uta api` / `uta web`); the app can link it, set tool permissions and chat with it from the Workbench | `8765` |
+| [Hayula Agents](https://github.com/yahyasaqban-lab/hayula-agents) dashboard | Autonomous Arabic-first agent (`hayula dashboard`); the app can link its provider, start/cancel runs and stream events | `5050` |
+
+```bash
+# UTA auto-discovers :8080 / :1234 / :3456, or point it explicitly:
+uta --base-url http://localhost:8080/v1 --model "<loaded model>"
+
+# Hayula: "Link Hayula" writes only model.provider/base_url/model in ~/hayula-agents/config.yaml
+hayula dashboard            # paste the printed one-time token into the app
+hayula dashboard --host 0.0.0.0   # needed to drive it from a phone/tablet over LAN
+```
+
+Security defaults: the provider server binds to `127.0.0.1`; LAN (`0.0.0.0`) is opt-in with an optional bearer token. Cleartext `http://` clients are limited to localhost / private LAN addresses. Tokens are kept in memory and never logged. GGUF models have no native function calling, so `tools` are described in the system prompt and `<tool_call>{...}</tool_call>` output is converted to OpenAI `tool_calls` (non-streaming requests).
+
 ## Building Locally
+
 
 First, clone `llama.cpp v1.1.1` once at the repository root (shared by all platforms):
 

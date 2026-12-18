@@ -30,6 +30,8 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
         INFOPLIST_KEY_UIFileSharingEnabled: YES
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Local AI Studio connects to or serves local GGUF models for Uta v7.1 on your local network."
+        INFOPLIST_KEY_NSAppTransportSecurity_NSAllowsLocalNetworking: YES
         ENABLE_HARDENED_RUNTIME: NO
         CODE_SIGN_STYLE: Automatic
         HEADER_SEARCH_PATHS:
@@ -46,10 +48,12 @@ targets:
         embed: true
       - sdk: Metal.framework
       - sdk: Accelerate.framework
+      - sdk: Network.framework
       - sdk: Foundation.framework
     entitlements:
       path: Sources/LocalAIStudio.entitlements
       properties:
         com.apple.security.app-sandbox: false
         com.apple.security.network.client: true
+        com.apple.security.network.server: true
         com.apple.developer.kernel.increased-memory-limit: true

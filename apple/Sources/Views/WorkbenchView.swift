@@ -31,11 +31,14 @@ struct WorkbenchView: View {
 
     var body: some View {
         let session = viewModel.activeSession
+        let isUta = viewModel.workbenchBackend == .utaAgent
         let isReady: Bool = {
+            if isUta { return true }
             if case .ready = viewModel.engineState { return true }
             return false
         }()
         let isGenerating: Bool = {
+            if isUta { return viewModel.isUtaStreaming }
             if case .generating = viewModel.engineState { return true }
             return false
         }()
@@ -86,6 +89,15 @@ struct WorkbenchView: View {
 
                 // Quick parameters + Model Switcher bar
                 HStack(spacing: 8) {
+                    Picker("Backend", selection: Binding(
+                        get: { viewModel.workbenchBackend },
+                        set: { viewModel.setWorkbenchBackend($0) }
+                    )) {
+                        ForEach(AppleWorkbenchBackend.allCases) { b in Text(b.rawValue).tag(b) }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .fixedSize()
                     Menu {
                         if viewModel.installedModels.isEmpty {
                             Button("No models installed — Open Models") { onOpenModels() }

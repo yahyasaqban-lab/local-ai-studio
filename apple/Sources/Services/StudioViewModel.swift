@@ -22,10 +22,62 @@ final class StudioViewModel: ObservableObject {
     @Published var runnableOnly: Bool = false
     @Published var ramProfileOverrideGb: Int? = nil
 
+    // UTA + Hayula agent network
+    @Published var workbenchBackend: AppleWorkbenchBackend = .localGguf
+    @Published var utaServerStatus = UtaServerStatus()
+    @Published var utaLogs: [UtaRequestLogEntry] = []
+    @Published var utaDaemonUrl: String = "http://127.0.0.1:8765"
+    @Published var utaDaemonSnapshot = UtaDaemonSnapshot()
+    @Published var isProbingUta: Bool = false
+    @Published var isUtaStreaming: Bool = false
+    @Published var hayulaUrl: String = "http://127.0.0.1:5050"
+    @Published var hayulaToken: String = ""
+    @Published var hayulaSnapshot = HayulaSnapshot()
+    @Published var hayulaRunId: String?
+    @Published var hayulaRunning: Bool = false
+    @Published var hayulaEvents: [String] = []
+
     let deviceSpecs = AppleDeviceSpecs.current()
     let store: StudioStore
     let hfService: HuggingFaceService
     let engine: LlamaEngineService
+
+    private let utaClient = UtaAgentClient()
+    private let hayulaClient = HayulaAgentClient()
+    private lazy var utaLocalServer: UtaLocalServer = UtaLocalServer(
+        engine: engine,
+        snapshotProvider: { [weak self] in
+            await MainActor.run { () -> (installed: [LocalModel], loaded: LocalModel?, settings: RunSettings) in
+                guard let self else { return ([], nil, RunSettings()) }
+                var loaded: LocalModel?
+                switch self.engineState {
+                case let .ready(m, _), let .generating(m, _): loaded = m
+                default: break
+                }
+                return (self.installedModels, loaded, self.activeSession?.settings ?? RunSettings())
+            }
+        },
+        ensureLoaded: { [weak self] model in
+            guard let self else { return }
+            let settings = await MainActor.run { () -> RunSettings in
+                self.engineState = .loading(model)
+                return self.activeSession?.settings ?? RunSettings()
+            }
+            do {
+                let info = try await self.engine.loadModel(model: model, settings: settings)
+                await MainActor.run { self.engineState = .ready(model, info) }
+            } catch {
+                await MainActor.run { self.engineState = .error(error.localizedDescription) }
+                throw error
+            }
+        },
+        onLog: { [weak self] entry in
+            Task { @MainActor in
+                guard let self else { return }
+                self.utaLogs = Array(([entry] + self.utaLogs).prefix(60))
+            }
+        }
+    )
 
     private var generationTask: Task<Void, Never>?
     private var downloadTasks: [String: Task<Void, Never>] = [:]
@@ -245,9 +297,11 @@ final class StudioViewModel: ObservableObject {
     func sendUserMessage(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        guard case .ready = engineState else {
-            showNotice("Load a local GGUF model first in Models.")
-            return
+        if workbenchBackend == .localGguf {
+            guard case .ready = engineState else {
+                showNotice("Load a local GGUF model first in Models.")
+                return
+            }
         }
         mutateActiveSession { s in
             if s.messages.isEmpty {
@@ -260,7 +314,9 @@ final class StudioViewModel: ObservableObject {
     }
 
     func regenerateLastResponse() {
-        guard case .ready = engineState else { return }
+        if workbenchBackend == .localGguf {
+            guard case .ready = engineState else { return }
+        }
         stopGeneration()
         mutateActiveSession { s in
             if s.messages.last?.role == .assistant {
@@ -271,10 +327,16 @@ final class StudioViewModel: ObservableObject {
     }
 
     func stopGeneration() {
+        generationTask?.cancel()
         engine.cancelGeneration()
+        if isUtaStreaming { isUtaStreaming = false }
     }
 
     private func runAssistantTurn() {
+        if workbenchBackend == .utaAgent {
+            runUtaAgentTurn()
+            return
+        }
         guard let session = activeSession,
               case let .ready(model, info) = engineState else { return }
 
@@ -319,6 +381,213 @@ final class StudioViewModel: ObservableObject {
                 showNotice(errorMsg)
             }
         }
+    }
+
+    // MARK: - UTA agent + provider server
+
+    private func runUtaAgentTurn() {
+        guard let session = activeSession else { return }
+        generationTask?.cancel()
+        streamingBuffer = ""
+        isUtaStreaming = true
+        let url = utaDaemonUrl
+        generationTask = Task {
+            var accumulated = ""
+            var finalMetrics: GenerationMetrics?
+            var errorMsg: String?
+            for await event in utaClient.streamChatViaUta(utaDaemonUrl: url, messages: session.messages) {
+                switch event {
+                case let .token(piece):
+                    accumulated += piece
+                    streamingBuffer = accumulated
+                case let .completed(metrics): finalMetrics = metrics
+                case let .failed(msg): errorMsg = msg
+                }
+            }
+            let trimmed = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                mutateActiveSession { s in
+                    s.messages.append(ChatMessage(role: .assistant, content: trimmed, metrics: finalMetrics))
+                    s.updatedAt = Date()
+                }
+            }
+            streamingBuffer = ""
+            isUtaStreaming = false
+            if let errorMsg { showNotice(errorMsg) }
+        }
+    }
+
+    private func currentModelName() -> String {
+        switch engineState {
+        case let .ready(m, _), let .generating(m, _): return m.name
+        default: return arrangedInstalledModels.first?.name ?? "local-gguf"
+        }
+    }
+
+    func setWorkbenchBackend(_ backend: AppleWorkbenchBackend) {
+        stopGeneration()
+        workbenchBackend = backend
+        if backend == .utaAgent { probeUtaDaemon(silent: true) }
+    }
+
+    func startUtaLocalServer(port: Int, allowLan: Bool, bearerToken: String) {
+        let cleanPort = max(1024, min(65535, port))
+        do {
+            try utaLocalServer.start(port: cleanPort, allowLan: allowLan, bearerToken: bearerToken)
+            var status = utaServerStatus
+            status.isRunning = true
+            status.port = cleanPort
+            status.allowLan = allowLan
+            status.bearerToken = bearerToken
+            status.lanIp = detectAppleLanIpv4()
+            status.error = nil
+            utaServerStatus = status
+            showNotice("UTA provider active on \(status.preferredEndpointForUta)")
+        } catch {
+            utaServerStatus.isRunning = false
+            utaServerStatus.error = error.localizedDescription
+            showNotice("Failed to start server: \(error.localizedDescription)")
+        }
+    }
+
+    func stopUtaLocalServer() {
+        utaLocalServer.stop()
+        utaServerStatus.isRunning = false
+        utaServerStatus.error = nil
+        showNotice("Stopped UTA provider server")
+    }
+
+    func clearUtaLogs() { utaLogs = [] }
+
+    func probeUtaDaemon(silent: Bool = false) {
+        let url = utaDaemonUrl
+        Task {
+            isProbingUta = true
+            let snap = await utaClient.probeDaemon(rawUrl: url)
+            utaDaemonSnapshot = snap
+            isProbingUta = false
+            if !silent { showNotice(snap.statusMessage) }
+        }
+    }
+
+    func linkLocalStudioToRunningUta() {
+        let current = utaServerStatus
+        let host = utaDaemonUrl.replacingOccurrences(of: "http://", with: "").replacingOccurrences(of: "https://", with: "")
+            .split(separator: "/").first.map(String.init)?.split(separator: ":").first.map(String.init) ?? ""
+        let needsLan = host != "127.0.0.1" && host != "localhost"
+        if !current.isRunning || (needsLan && !current.allowLan) {
+            startUtaLocalServer(port: current.port, allowLan: current.allowLan || needsLan, bearerToken: current.bearerToken)
+        }
+        let active = utaServerStatus
+        let endpoint = needsLan ? active.lanBaseUrl : active.localBaseUrl
+        let model = currentModelName()
+        Task {
+            isProbingUta = true
+            do {
+                utaDaemonSnapshot = try await utaClient.pushLocalStudioConfigToUta(
+                    utaDaemonUrl: utaDaemonUrl, localStudioBaseUrl: endpoint, modelName: model, apiKey: active.bearerToken
+                )
+                showNotice("Linked UTA daemon to \(endpoint) (\(model))")
+            } catch {
+                showNotice("Failed to link UTA daemon: \(error.localizedDescription)")
+            }
+            isProbingUta = false
+        }
+    }
+
+    func setUtaPermissionMode(_ mode: String) {
+        Task {
+            do {
+                utaDaemonSnapshot = try await utaClient.updatePermissionMode(utaDaemonUrl: utaDaemonUrl, mode: mode)
+                showNotice("Set UTA permission mode to '\(mode)'")
+            } catch {
+                showNotice("Failed to update UTA mode: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func resetUtaAgentHistory() {
+        Task {
+            do {
+                try await utaClient.resetUtaHistory(utaDaemonUrl: utaDaemonUrl)
+                showNotice("Reset UTA agent history")
+            } catch {
+                showNotice("Failed to reset UTA history: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    #if os(macOS)
+    func saveLocalStudioToUtaSettingsFile() {
+        do {
+            let file = try utaClient.writeLocalUtaSettingsFile(
+                localStudioBaseUrl: utaServerStatus.localBaseUrl, modelName: currentModelName(), apiKey: utaServerStatus.bearerToken
+            )
+            showNotice("Saved provider to \(file.path)")
+        } catch {
+            showNotice("Failed to write settings: \(error.localizedDescription)")
+        }
+    }
+    #endif
+
+    // MARK: - Hayula Agents network
+
+    func probeHayula() {
+        let url = hayulaUrl, token = hayulaToken
+        Task { hayulaSnapshot = await hayulaClient.probe(rawUrl: url, token: token) }
+    }
+
+    func linkLocalStudioToHayula() {
+        if !utaServerStatus.isRunning {
+            startUtaLocalServer(port: utaServerStatus.port, allowLan: utaServerStatus.allowLan, bearerToken: utaServerStatus.bearerToken)
+        }
+        let model = currentModelName()
+        let base = utaServerStatus.localBaseUrl
+        #if os(macOS)
+        do {
+            let file = try hayulaClient.writeHayulaConfig(baseUrlV1: base, model: model)
+            showNotice("Hayula config written: \(file.path)")
+        } catch {
+            showNotice("Could not write Hayula config: \(error.localizedDescription)")
+        }
+        #endif
+        let url = hayulaUrl, token = hayulaToken
+        Task {
+            if !token.isEmpty {
+                do { try await hayulaClient.pushProvider(rawUrl: url, token: token, model: model) }
+                catch { showNotice("Hayula dashboard not updated: \(error.localizedDescription)") }
+            }
+            hayulaSnapshot = await hayulaClient.probe(rawUrl: url, token: token)
+        }
+    }
+
+    func runHayulaTask(_ task: String, plan: Bool) {
+        let clean = task.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !hayulaRunning else { return }
+        let url = hayulaUrl, token = hayulaToken
+        hayulaRunning = true
+        hayulaEvents = ["▶ \(clean)"]
+        Task {
+            do {
+                let runId = try await hayulaClient.startRun(rawUrl: url, token: token, task: clean, plan: plan)
+                hayulaRunId = runId
+                try await hayulaClient.followRun(rawUrl: url, token: token, runId: runId) { [weak self] line in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.hayulaEvents = Array((self.hayulaEvents + [line]).suffix(300))
+                    }
+                }
+            } catch {
+                showNotice("Hayula run failed: \(error.localizedDescription)")
+            }
+            hayulaRunning = false
+        }
+    }
+
+    func cancelHayulaRun() {
+        guard let id = hayulaRunId else { return }
+        let url = hayulaUrl, token = hayulaToken
+        Task { await hayulaClient.cancelRun(rawUrl: url, token: token, runId: id) }
     }
 
     func loadModel(_ model: LocalModel) {

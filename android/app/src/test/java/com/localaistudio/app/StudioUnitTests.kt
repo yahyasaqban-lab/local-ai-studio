@@ -124,4 +124,21 @@ class StudioUnitTests {
         assertEquals("1.0 MB", formatBytes(1024L * 1024L))
         assertEquals("2.00 GB", formatBytes(2L * 1024L * 1024L * 1024L))
     }
+
+    @Test
+    fun utaBridge_validatesPrivateLanAndEndpoints() {
+        assertTrue(com.localaistudio.app.uta.isLoopbackOrPrivateLanHost("localhost"))
+        assertTrue(com.localaistudio.app.uta.isLoopbackOrPrivateLanHost("127.0.0.1"))
+        assertTrue(com.localaistudio.app.uta.isLoopbackOrPrivateLanHost("192.168.1.42"))
+        assertTrue(com.localaistudio.app.uta.isLoopbackOrPrivateLanHost("10.0.0.15"))
+        assertTrue(com.localaistudio.app.uta.isLoopbackOrPrivateLanHost("172.20.5.9"))
+        org.junit.Assert.assertFalse(com.localaistudio.app.uta.isLoopbackOrPrivateLanHost("8.8.8.8"))
+        org.junit.Assert.assertFalse(com.localaistudio.app.uta.isLoopbackOrPrivateLanHost("example.com"))
+
+        val localOnly = com.localaistudio.app.uta.UtaServerStatus(port = 8080, allowLan = false, lanIp = "192.168.1.50")
+        assertEquals("http://127.0.0.1:8080/v1", localOnly.preferredEndpointForUta)
+
+        val lanAllowed = com.localaistudio.app.uta.UtaServerStatus(port = 3456, allowLan = true, lanIp = "192.168.1.50")
+        assertEquals("http://192.168.1.50:3456/v1", lanAllowed.preferredEndpointForUta)
+    }
 }

@@ -76,6 +76,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
@@ -180,6 +181,8 @@ fun DesktopStudioApp(controller: DesktopController) {
                         onRegenerate = controller::regenerateLast,
                         onClear = controller::clearActiveSession,
                         onOpenModels = { controller.selectSection(DesktopSection.MODELS) },
+                        onOpenUta = { controller.selectSection(DesktopSection.UTA) },
+                        onSetBackend = controller::setWorkbenchBackend,
                         onSwitchModel = controller::loadModel,
                         onUnloadModel = controller::unloadModel,
                         onExportMarkdown = {
@@ -196,6 +199,11 @@ fun DesktopStudioApp(controller: DesktopController) {
                         }
                     )
                     DesktopSection.MODELS -> DesktopModelsPane(
+                        uiState = uiState,
+                        engineState = engineState,
+                        controller = controller
+                    )
+                    DesktopSection.UTA -> DesktopUtaPane(
                         uiState = uiState,
                         engineState = engineState,
                         controller = controller
@@ -268,6 +276,36 @@ private fun LeftSidebar(
                     modifier = Modifier.weight(1f)
                 )
             }
+            Spacer(Modifier.height(4.dp))
+            val utaActive = uiState.utaServerStatus.isRunning || uiState.utaDaemonSnapshot.reachable
+            FilterChip(
+                selected = uiState.section == DesktopSection.UTA,
+                onClick = { onSelectSection(DesktopSection.UTA) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (utaActive) Icons.Rounded.CheckCircle else Icons.Rounded.Code,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = if (utaActive) StudioTeal else MaterialTheme.colorScheme.primary
+                    )
+                },
+                label = {
+                    Text(
+                        when {
+                            uiState.utaServerStatus.isRunning && uiState.utaDaemonSnapshot.reachable ->
+                                "UTA Hub • Linked (:${uiState.utaServerStatus.port})"
+                            uiState.utaServerStatus.isRunning ->
+                                "UTA Hub • Serving :${uiState.utaServerStatus.port}"
+                            uiState.utaDaemonSnapshot.reachable ->
+                                "UTA Hub • Agent Online"
+                            else -> "UTA v7.1 Integration"
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
 
             Spacer(Modifier.height(14.dp))
             Text("PROMPT LIBRARY", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -337,6 +375,8 @@ private fun DesktopWorkbenchPane(
     onRegenerate: () -> Unit,
     onClear: () -> Unit,
     onOpenModels: () -> Unit,
+    onOpenUta: () -> Unit,
+    onSetBackend: (WorkbenchBackend) -> Unit,
     onSwitchModel: (LocalModel) -> Unit,
     onUnloadModel: () -> Unit,
     onExportMarkdown: () -> Unit,
@@ -350,8 +390,9 @@ private fun DesktopWorkbenchPane(
     var exportMenuOpen by remember { mutableStateOf(false) }
     var modelMenuOpen by remember { mutableStateOf(false) }
 
-    val isReady = engineState is EngineState.Ready
-    val isGenerating = engineState is EngineState.Generating
+    val isUtaMode = uiState.workbenchBackend == WorkbenchBackend.UTA_AGENT
+    val isReady = if (isUtaMode) true else engineState is EngineState.Ready
+    val isGenerating = (engineState is EngineState.Generating) || uiState.isUtaStreaming
     val loadedModel = when (engineState) {
         is EngineState.Ready -> engineState.model
         is EngineState.Generating -> engineState.model
@@ -365,7 +406,7 @@ private fun DesktopWorkbenchPane(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Top workbench bar with Quick Model Switcher
+        // Top workbench bar with Quick Model Switcher + UTA Agent Mode Switcher
         Surface(color = MaterialTheme.colorScheme.surface) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
@@ -374,7 +415,7 @@ private fun DesktopWorkbenchPane(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
@@ -384,70 +425,92 @@ private fun DesktopWorkbenchPane(
                         overflow = TextOverflow.Ellipsis
                     )
 
-                    // Quick Model Switcher Dropdown ("Change model" directly in Workbench)
-                    Box {
-                        OutlinedButton(
-                            onClick = { modelMenuOpen = true },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Icon(Icons.Rounded.Memory, null, modifier = Modifier.size(15.dp), tint = if (isReady) StudioTeal else StudioBlue)
-                            Spacer(Modifier.width(6.dp))
+                    FilterChip(
+                        selected = !isUtaMode,
+                        onClick = { onSetBackend(WorkbenchBackend.LOCAL_GGUF) },
+                        label = { Text("Local GGUF", style = MaterialTheme.typography.labelSmall) }
+                    )
+                    FilterChip(
+                        selected = isUtaMode,
+                        onClick = { onSetBackend(WorkbenchBackend.UTA_AGENT) },
+                        label = {
                             Text(
-                                text = when (engineState) {
-                                    is EngineState.Loading -> "Loading ${engineState.model.name}..."
-                                    is EngineState.Ready -> engineState.model.name
-                                    is EngineState.Generating -> engineState.model.name
-                                    else -> "Select / Change Model"
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                if (uiState.utaDaemonSnapshot.reachable) "UTA Agent • Online" else "UTA Agent (:8765)",
+                                style = MaterialTheme.typography.labelSmall
                             )
-                            Icon(Icons.Rounded.ArrowDropDown, null, modifier = Modifier.size(18.dp))
                         }
+                    )
 
-                        DropdownMenu(expanded = modelMenuOpen, onDismissRequest = { modelMenuOpen = false }) {
-                            if (uiState.installedModels.isEmpty()) {
-                                DropdownMenuItem(
-                                    text = { Text("No installed models — open Models Library") },
-                                    onClick = { modelMenuOpen = false; onOpenModels() }
+                    // Quick Model Switcher Dropdown ("Change model" directly in Workbench)
+                    if (!isUtaMode) {
+                        Box {
+                            OutlinedButton(
+                                onClick = { modelMenuOpen = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Icon(Icons.Rounded.Memory, null, modifier = Modifier.size(15.dp), tint = if (engineState is EngineState.Ready) StudioTeal else StudioBlue)
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = when (engineState) {
+                                        is EngineState.Loading -> "Loading ${engineState.model.name}..."
+                                        is EngineState.Ready -> engineState.model.name
+                                        is EngineState.Generating -> engineState.model.name
+                                        else -> "Select / Change Model"
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                            } else {
-                                uiState.arrangedInstalledModels.forEach { m ->
-                                    val compat = uiState.compatibilityFor(m.sizeBytes, alreadyInstalled = true)
-                                    val active = loadedModel?.id == m.id
-                                    DropdownMenuItem(
-                                        text = {
-                                            Column {
-                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                    if (active) Icon(Icons.Rounded.CheckCircle, null, tint = StudioTeal, modifier = Modifier.size(14.dp))
-                                                    if (m.isPinned) Icon(Icons.Rounded.Star, null, tint = StudioAmber, modifier = Modifier.size(13.dp))
-                                                    Text(m.name, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal)
-                                                }
-                                                Text(
-                                                    "${formatBytes(m.sizeBytes)} • ${compat.availability.label} • ${compat.speedTier}",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                        },
-                                        onClick = {
-                                            modelMenuOpen = false
-                                            if (!active) onSwitchModel(m)
-                                        }
-                                    )
-                                }
-                                HorizontalDivider()
-                                if (loadedModel != null) {
-                                    DropdownMenuItem(
-                                        text = { Text("Unload Current Model") },
-                                        onClick = { modelMenuOpen = false; onUnloadModel() }
-                                    )
-                                }
-                                DropdownMenuItem(
-                                    text = { Text("Manage & Arrange Models...") },
-                                    onClick = { modelMenuOpen = false; onOpenModels() }
-                                )
+                                Icon(Icons.Rounded.ArrowDropDown, null, modifier = Modifier.size(18.dp))
                             }
+
+                            DropdownMenu(expanded = modelMenuOpen, onDismissRequest = { modelMenuOpen = false }) {
+                                if (uiState.installedModels.isEmpty()) {
+                                    DropdownMenuItem(
+                                        text = { Text("No installed models — open Models Library") },
+                                        onClick = { modelMenuOpen = false; onOpenModels() }
+                                    )
+                                } else {
+                                    uiState.arrangedInstalledModels.forEach { m ->
+                                        val compat = uiState.compatibilityFor(m.sizeBytes, alreadyInstalled = true)
+                                        val active = loadedModel?.id == m.id
+                                        DropdownMenuItem(
+                                            text = {
+                                                Column {
+                                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                        if (active) Icon(Icons.Rounded.CheckCircle, null, tint = StudioTeal, modifier = Modifier.size(14.dp))
+                                                        if (m.isPinned) Icon(Icons.Rounded.Star, null, tint = StudioAmber, modifier = Modifier.size(13.dp))
+                                                        Text(m.name, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal)
+                                                    }
+                                                    Text(
+                                                        "${formatBytes(m.sizeBytes)} • ${compat.availability.label} • ${compat.speedTier}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            },
+                                            onClick = {
+                                                modelMenuOpen = false
+                                                if (!active) onSwitchModel(m)
+                                            }
+                                        )
+                                    }
+                                    HorizontalDivider()
+                                    if (loadedModel != null) {
+                                        DropdownMenuItem(
+                                            text = { Text("Unload Current Model") },
+                                            onClick = { modelMenuOpen = false; onUnloadModel() }
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text("Manage & Arrange Models...") },
+                                        onClick = { modelMenuOpen = false; onOpenModels() }
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        TextButton(onClick = onOpenUta, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                            Text("Configure UTA Hub →", style = MaterialTheme.typography.labelSmall)
                         }
                     }
                 }
@@ -512,9 +575,27 @@ private fun DesktopWorkbenchPane(
                 ) {
                     Icon(Icons.Rounded.AutoAwesome, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(44.dp))
                     Spacer(Modifier.height(10.dp))
-                    Text("Local AI Studio Workbench", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        if (isUtaMode) "UTA v7.1 Coding Agent Workbench" else "Local AI Studio Workbench",
+                        style = MaterialTheme.typography.titleLarge
+                    )
                     Spacer(Modifier.height(6.dp))
-                    if (!isReady) {
+                    if (isUtaMode) {
+                        Text(
+                            if (uiState.utaDaemonSnapshot.reachable)
+                                "Connected to Uta v${uiState.utaDaemonSnapshot.version} (${uiState.utaDaemonSnapshot.activeProvider}/${uiState.utaDaemonSnapshot.activeModel}) in ${uiState.utaDaemonSnapshot.cwd}."
+                            else
+                                "Start 'uta api' or 'uta web' on ${uiState.utaDaemonUrl}, or open UTA Hub to link Local AI Studio as Uta's local LLM provider.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(14.dp))
+                        OutlinedButton(onClick = onOpenUta) {
+                            Icon(Icons.Rounded.Code, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Open UTA v7.1 Integration Hub")
+                        }
+                    } else if (!isReady) {
                         Text(
                             "Download a GGUF model from Hugging Face or import a local .gguf file to start running offline.",
                             style = MaterialTheme.typography.bodyMedium,
@@ -558,7 +639,7 @@ private fun DesktopWorkbenchPane(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = if (isUser) "USER" else "MODEL",
+                                        text = if (isUser) "USER" else if (isUtaMode) "UTA AGENT" else "MODEL",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold,
                                         color = if (isUser) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
@@ -606,7 +687,12 @@ private fun DesktopWorkbenchPane(
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                         CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp)
                                         Text(
-                                            if (uiState.streamingBuffer.isEmpty()) "MODEL • PREFILLING..." else "MODEL • GENERATING...",
+                                            when {
+                                                isUtaMode && uiState.streamingBuffer.isEmpty() -> "UTA AGENT • RUNNING TOOLS..."
+                                                isUtaMode -> "UTA AGENT • STREAMING..."
+                                                uiState.streamingBuffer.isEmpty() -> "MODEL • PREFILLING..."
+                                                else -> "MODEL • GENERATING..."
+                                            },
                                             style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.secondary
                                         )
@@ -651,8 +737,11 @@ private fun DesktopWorkbenchPane(
                     maxLines = 6,
                     placeholder = {
                         Text(
-                            if (isReady) "Type a prompt... (${if (isMacOs()) "⌘+Enter" else "Ctrl+Enter"} to run)"
-                            else "Load a model first to run prompts locally..."
+                            when {
+                                isUtaMode -> "Ask UTA Agent to inspect files, run bash/git, or edit code... (${if (isMacOs()) "⌘+Enter" else "Ctrl+Enter"} to run)"
+                                isReady -> "Type a prompt... (${if (isMacOs()) "⌘+Enter" else "Ctrl+Enter"} to run)"
+                                else -> "Load a model first to run prompts locally..."
+                            }
                         )
                     }
                 )
@@ -1191,5 +1280,500 @@ private fun AvailabilityBadge(compat: ModelCompatibility) {
             color = color,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
         )
+    }
+}
+
+@Composable
+private fun DesktopUtaPane(
+    uiState: DesktopUiState,
+    engineState: EngineState,
+    controller: DesktopController
+) {
+    val clipboard = LocalClipboardManager.current
+    val srv = uiState.utaServerStatus
+    val snap = uiState.utaDaemonSnapshot
+
+    var portText by remember(srv.port) { mutableStateOf(srv.port.toString()) }
+    var allowLan by remember(srv.allowLan) { mutableStateOf(srv.allowLan) }
+    var tokenDraft by remember(srv.bearerToken) { mutableStateOf(srv.bearerToken) }
+
+    val activeModelName = when (engineState) {
+        is EngineState.Ready -> engineState.model.name
+        is EngineState.Generating -> engineState.model.name
+        else -> uiState.arrangedInstalledModels.firstOrNull()?.name ?: "local-gguf"
+    }
+    val cliSnippet = buildString {
+        append("uta --base-url ${srv.localBaseUrl} --model \"$activeModelName\"")
+        if (tokenDraft.isNotBlank()) append(" --api-key \"$tokenDraft\"")
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("UTA v7.1 Integration Hub", style = MaterialTheme.typography.headlineSmall)
+                    Text(
+                        "Two-way bridge with yahyasaqban-lab/uta — serve local GGUF models to Uta's auto-discovery & drive Uta's 21-tool coding agent.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                OutlinedButton(onClick = { controller.probeUtaDaemon(silent = false) }) {
+                    Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Refresh Status")
+                }
+            }
+        }
+
+        // Card 1: Local AI Studio -> UTA Local Provider Server (:8080 / :1234 / :3456)
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(
+                    1.dp,
+                    if (srv.isRunning) StudioTeal.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outlineVariant
+                )
+            ) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("1. Local AI Studio → UTA Local Provider Server", style = MaterialTheme.typography.titleMedium)
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = (if (srv.isRunning) StudioTeal else MaterialTheme.colorScheme.outline).copy(alpha = 0.18f)
+                                ) {
+                                    Text(
+                                        text = if (srv.isRunning) "RUNNING :${srv.port}" else "STOPPED",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (srv.isRunning) StudioTeal else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                "Exposes OpenAI-compatible /v1/models and /v1/chat/completions (streaming SSE + GBNF JSON) auto-detected by Uta v7 config.py.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        if (srv.isRunning) {
+                            OutlinedButton(onClick = controller::stopUtaLocalServer) {
+                                Icon(Icons.Rounded.Stop, null, modifier = Modifier.size(16.dp), tint = StudioCoral)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Stop Server")
+                            }
+                        } else {
+                            Button(
+                                onClick = {
+                                    val p = portText.toIntOrNull() ?: 8080
+                                    controller.startUtaLocalServer(p, allowLan, tokenDraft)
+                                }
+                            ) {
+                                Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Start Provider Server")
+                            }
+                        }
+                    }
+
+                    // Port presets matching uta/config.py KNOWN_PROVIDERS
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
+                        Text("UTA Auto-Detect Presets:", style = MaterialTheme.typography.labelMedium)
+                        listOf(
+                            8080 to "8080 (llamacpp)",
+                            1234 to "1234 (lmstudio)",
+                            3456 to "3456 (hayula)"
+                        ).forEach { (presetPort, label) ->
+                            FilterChip(
+                                selected = portText == presetPort.toString(),
+                                onClick = {
+                                    portText = presetPort.toString()
+                                    if (srv.isRunning) {
+                                        controller.startUtaLocalServer(presetPort, allowLan, tokenDraft)
+                                    }
+                                },
+                                label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = portText,
+                            onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
+                            label = { Text("Port") },
+                            singleLine = true,
+                            modifier = Modifier.width(120.dp)
+                        )
+                        OutlinedTextField(
+                            value = tokenDraft,
+                            onValueChange = { tokenDraft = it },
+                            label = { Text("Optional Bearer API Key") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Switch(
+                                checked = allowLan,
+                                onCheckedChange = { checked ->
+                                    allowLan = checked
+                                    if (srv.isRunning) {
+                                        controller.startUtaLocalServer(portText.toIntOrNull() ?: 8080, checked, tokenDraft)
+                                    }
+                                }
+                            )
+                            Column {
+                                Text("Allow LAN (0.0.0.0)", style = MaterialTheme.typography.labelMedium)
+                                Text(
+                                    if (allowLan) srv.lanBaseUrl else "127.0.0.1 only",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("UTA CLI Quick Launch", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                                SelectionContainer {
+                                    Text(cliSnippet, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(cliSnippet))
+                                        controller.showNotice("Copied uta CLI command")
+                                    }
+                                ) {
+                                    Icon(Icons.Rounded.ContentCopy, null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Copy Command")
+                                }
+                                FilledTonalButton(onClick = controller::saveLocalStudioToUtaSettingsFile) {
+                                    Icon(Icons.Rounded.Key, null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Write ~/.uta/settings.json")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Card 2: UTA v7.1 Unified Agent Server Bridge (:8765)
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(
+                    1.dp,
+                    if (snap.reachable) StudioBlue.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outlineVariant
+                )
+            ) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("2. UTA v7.1 Coding Agent Daemon Bridge (:8765)", style = MaterialTheme.typography.titleMedium)
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = (if (snap.reachable) StudioTeal else StudioAmber).copy(alpha = 0.18f)
+                                ) {
+                                    Text(
+                                        text = if (snap.reachable) "CONNECTED • v${snap.version}" else "OFFLINE",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (snap.reachable) StudioTeal else StudioAmber,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                "Connects to 'uta api' or 'uta web' (:8765) to configure Uta live or run Uta's 21 agent tools directly inside Workbench.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = uiState.utaDaemonUrl,
+                            onValueChange = controller::updateUtaDaemonUrl,
+                            label = { Text("UTA Unified Server URL (uta api / uta web)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilledTonalButton(
+                            onClick = { controller.probeUtaDaemon(silent = false) },
+                            enabled = !uiState.isProbingUta
+                        ) {
+                            if (uiState.isProbingUta) {
+                                CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text("Connect / Probe")
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Status: ${snap.statusMessage}", style = MaterialTheme.typography.labelMedium)
+                            if (snap.reachable) {
+                                Text(
+                                    "Active Provider: ${snap.activeProvider.ifBlank { "auto" }} • Model: ${snap.activeModel.ifBlank { "none" }} • Base URL: ${snap.configuredBaseUrl.ifBlank { "(default)" }}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Text(
+                                    "Agent Working Directory: ${snap.cwd}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("Tool Permission Mode:", style = MaterialTheme.typography.labelSmall)
+                                    listOf("ask", "allow", "deny").forEach { mode ->
+                                        FilterChip(
+                                            selected = snap.permissionMode == mode,
+                                            onClick = { controller.setUtaPermissionMode(mode) },
+                                            label = { Text(mode, style = MaterialTheme.typography.labelSmall) }
+                                        )
+                                    }
+                                }
+                                if (snap.tools.isNotEmpty()) {
+                                    Text(
+                                        "Agent Tools (${snap.tools.size}): ${snap.tools.joinToString(", ")}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    "Tip: Run `uta api` or `uta web` in any project folder to expose Uta's unified agent server on port 8765.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(onClick = controller::linkLocalStudioToRunningUta) {
+                            Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Link Running UTA to Local AI Studio")
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                controller.setWorkbenchBackend(WorkbenchBackend.UTA_AGENT)
+                                controller.selectSection(DesktopSection.WORKBENCH)
+                            }
+                        ) {
+                            Icon(Icons.Rounded.Code, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Open UTA Agent in Workbench")
+                        }
+                        if (snap.reachable) {
+                            OutlinedButton(onClick = controller::resetUtaAgentHistory) {
+                                Text("Reset UTA History")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Card: Hayula Agents network node
+        item {
+            var task by remember { mutableStateOf("") }
+            var plan by remember { mutableStateOf(false) }
+            val hs = uiState.hayulaSnapshot
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("3. Hayula Agents (:5050)", style = MaterialTheme.typography.titleMedium)
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = (if (hs.reachable) StudioTeal else StudioAmber).copy(alpha = 0.18f)
+                        ) {
+                            Text(
+                                text = if (hs.reachable) "CONNECTED" else "OFFLINE",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (hs.reachable) StudioTeal else StudioAmber,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        "Agent network: the same provider server feeds UTA and Hayula. 'Link' writes ~/hayula-agents/config.yaml (provider/base_url/model only) and updates a running dashboard. Start it with `hayula dashboard`; paste the one-time token it prints.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = uiState.hayulaUrl,
+                            onValueChange = controller::updateHayulaUrl,
+                            label = { Text("Hayula dashboard URL") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = uiState.hayulaToken,
+                            onValueChange = controller::updateHayulaToken,
+                            label = { Text("Dashboard token") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Text("Status: ${hs.message}" + if (hs.model.isNotBlank()) " • ${hs.provider} / ${hs.model}" else "", style = MaterialTheme.typography.labelMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        FilledTonalButton(onClick = controller::probeHayula) { Text("Connect / Probe") }
+                        Button(onClick = controller::linkLocalStudioToHayula) { Text("Link Hayula to Local AI Studio") }
+                    }
+                    OutlinedTextField(
+                        value = task,
+                        onValueChange = { task = it },
+                        label = { Text("Task for Hayula agent (Arabic or English)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 2
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Button(
+                            onClick = { controller.runHayulaTask(task, plan) },
+                            enabled = task.isNotBlank() && !uiState.hayulaRunning && uiState.hayulaToken.isNotBlank()
+                        ) { Text(if (uiState.hayulaRunning) "Running…" else "Run on Hayula") }
+                        if (uiState.hayulaRunning) {
+                            OutlinedButton(onClick = controller::cancelHayulaRun) { Text("Cancel") }
+                        }
+                        Switch(checked = plan, onCheckedChange = { plan = it })
+                        Text("Plan first", style = MaterialTheme.typography.labelMedium)
+                    }
+                    if (uiState.hayulaEvents.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            SelectionContainer {
+                                Text(
+                                    uiState.hayulaEvents.takeLast(60).joinToString("\n"),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Card 3: Live Incoming Request Logs
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "3. Live UTA Provider Request Log (${uiState.utaLogs.size})",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        if (uiState.utaLogs.isNotEmpty()) {
+                            TextButton(onClick = controller::clearUtaLogs) { Text("Clear") }
+                        }
+                    }
+
+                    if (uiState.utaLogs.isEmpty()) {
+                        Text(
+                            "No incoming requests yet. Start the Provider Server above and run `uta` to watch live /v1/models and /v1/chat/completions traffic.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        uiState.utaLogs.take(20).forEach { entry ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    "[${entry.timestamp}] ${entry.method} ${entry.path} • ${entry.model}",
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                                Text(
+                                    entry.summary,
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StudioTeal
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

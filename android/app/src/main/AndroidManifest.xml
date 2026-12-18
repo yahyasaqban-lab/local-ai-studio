@@ -15,7 +15,10 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.LocalAIStudio"
-        android:usesCleartextTraffic="false">
+        android:usesCleartextTraffic="true">
+        <!-- Note: HuggingFaceClient strictly uses HTTPS. Cleartext HTTP is enabled only so UtaAgentClient
+             can reach local/Termux (127.0.0.1:8765) or private LAN (192.168.x.x:8765) Uta v7.1 daemons;
+             UtaAgentClient blocks http:// to any non-loopback / non-RFC1918 host. -->
 
         <activity
             android:name=".MainActivity"

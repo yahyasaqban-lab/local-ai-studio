@@ -33,13 +33,29 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+import com.localaistudio.app.uta.HayulaAgentClient
+import com.localaistudio.app.uta.HayulaSnapshot
+import com.localaistudio.app.uta.UtaAgentClient
+import com.localaistudio.app.uta.UtaDaemonSnapshot
+import com.localaistudio.app.uta.UtaLocalServer
+import com.localaistudio.app.uta.UtaRequestLogEntry
+import com.localaistudio.app.uta.UtaServerStatus
+
 enum class StudioTab {
     WORKBENCH,
-    MODELS
+    MODELS,
+    UTA
+}
+
+enum class WorkbenchBackend(val label: String) {
+    LOCAL_GGUF("Local GGUF"),
+    UTA_AGENT("UTA Agent")
 }
 
 data class StudioUiState(
     val activeTab: StudioTab = StudioTab.WORKBENCH,
+    val workbenchBackend: WorkbenchBackend = WorkbenchBackend.LOCAL_GGUF,
+    val isUtaStreaming: Boolean = false,
     val deviceSpecs: DeviceSpecs,
     val sessions: List<ChatSession> = emptyList(),
     val activeSessionId: String = "",
@@ -57,7 +73,18 @@ data class StudioUiState(
     val isImportingLocalFile: Boolean = false,
     val modelSortOrder: ModelSortOrder = ModelSortOrder.CUSTOM,
     val runnableOnly: Boolean = false,
-    val ramProfileOverrideGb: Int? = null
+    val ramProfileOverrideGb: Int? = null,
+    val utaServerStatus: UtaServerStatus = UtaServerStatus(),
+    val utaLogs: List<UtaRequestLogEntry> = emptyList(),
+    val utaDaemonUrl: String = "http://127.0.0.1:8765",
+    val utaDaemonSnapshot: UtaDaemonSnapshot = UtaDaemonSnapshot(),
+    val isProbingUta: Boolean = false,
+    val hayulaUrl: String = "http://192.168.1.10:5050",
+    val hayulaToken: String = "",
+    val hayulaSnapshot: HayulaSnapshot = HayulaSnapshot(false, "", "Not checked"),
+    val hayulaRunId: String? = null,
+    val hayulaRunning: Boolean = false,
+    val hayulaEvents: List<String> = emptyList()
 ) {
     val activeSession: ChatSession?
         get() = sessions.firstOrNull { it.id == activeSessionId } ?: sessions.firstOrNull()
@@ -148,6 +175,21 @@ class StudioViewModel(
     private var generationJob: Job? = null
     private val downloadJobs = mutableMapOf<String, Job>()
 
+    private val utaClient = UtaAgentClient()
+    private val utaLocalServer = UtaLocalServer(
+        engine = engine,
+        modelsProvider = { _uiState.value.arrangedInstalledModels },
+        settingsProvider = {
+            _uiState.value.activeSession?.settings
+                ?: RunSettings(threads = _uiState.value.deviceSpecs.recommendedThreads)
+        },
+        onLog = { entry ->
+            _uiState.update { state ->
+                state.copy(utaLogs = (listOf(entry) + state.utaLogs).take(60))
+            }
+        }
+    )
+
     init {
         viewModelScope.launch {
             val specs = deviceInfoProvider.getDeviceSpecs()
@@ -174,10 +216,165 @@ class StudioViewModel(
                 deviceSpecs = deviceInfoProvider.getDeviceSpecs()
             )
         }
+        if (tab == StudioTab.UTA) {
+            probeUtaDaemon(silent = true)
+        }
+    }
+
+    fun setWorkbenchBackend(backend: WorkbenchBackend) {
+        _uiState.update { it.copy(workbenchBackend = backend) }
+        if (backend == WorkbenchBackend.UTA_AGENT) {
+            probeUtaDaemon(silent = true)
+        }
     }
 
     fun refreshDeviceSpecs() {
         _uiState.update { it.copy(deviceSpecs = deviceInfoProvider.getDeviceSpecs()) }
+    }
+
+    // --- UTA v7.1 Integration ---
+
+    fun startUtaLocalServer(port: Int, allowLan: Boolean, bearerToken: String) {
+        val cleanPort = port.coerceIn(1024, 65535)
+        val res = utaLocalServer.start(viewModelScope, cleanPort, allowLan, bearerToken)
+        res.onSuccess {
+            val status = UtaServerStatus(
+                isRunning = true,
+                port = cleanPort,
+                allowLan = allowLan,
+                bearerToken = bearerToken.trim()
+            )
+            _uiState.update { it.copy(utaServerStatus = status) }
+            notify("UTA Provider active on ${status.preferredEndpointForUta}")
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(
+                    utaServerStatus = it.utaServerStatus.copy(
+                        isRunning = false,
+                        error = err.message ?: "Failed to bind port $cleanPort"
+                    )
+                )
+            }
+            notify("Failed to start server: ${err.message}")
+        }
+    }
+
+    fun stopUtaLocalServer() {
+        utaLocalServer.stop()
+        _uiState.update {
+            it.copy(utaServerStatus = it.utaServerStatus.copy(isRunning = false, error = null))
+        }
+        notify("Stopped UTA Local Provider server")
+    }
+
+    fun clearUtaLogs() {
+        _uiState.update { it.copy(utaLogs = emptyList()) }
+    }
+
+    fun updateUtaDaemonUrl(url: String) {
+        _uiState.update { it.copy(utaDaemonUrl = url) }
+    }
+
+    fun probeUtaDaemon(silent: Boolean = false) {
+        val url = _uiState.value.utaDaemonUrl
+        viewModelScope.launch {
+            _uiState.update { it.copy(isProbingUta = true) }
+            val snap = utaClient.probeDaemon(url)
+            _uiState.update { it.copy(utaDaemonSnapshot = snap, isProbingUta = false) }
+            if (!silent) {
+                notify(snap.statusMessage)
+            }
+        }
+    }
+
+    fun linkLocalStudioToRunningUta() {
+        val current = _uiState.value.utaServerStatus
+        val daemonHost = _uiState.value.utaDaemonUrl.removePrefix("http://").removePrefix("https://")
+            .substringBefore('/').substringBefore(':')
+        val needsLan = daemonHost != "127.0.0.1" && daemonHost != "localhost"
+        if (!current.isRunning || (needsLan && !current.allowLan)) {
+            startUtaLocalServer(current.port, allowLan = current.allowLan || needsLan, bearerToken = current.bearerToken)
+        }
+        val activeStatus = _uiState.value.utaServerStatus
+        val endpoint = if (needsLan) activeStatus.lanBaseUrl else activeStatus.localBaseUrl
+        val modelName = (engine.state.value as? EngineState.Ready)?.model?.name
+            ?: _uiState.value.arrangedInstalledModels.firstOrNull()?.name
+            ?: "local-gguf"
+        viewModelScope.launch {
+            _uiState.update { it.copy(isProbingUta = true) }
+            val res = utaClient.pushLocalStudioConfigToUta(
+                utaDaemonUrl = _uiState.value.utaDaemonUrl,
+                localStudioBaseUrl = endpoint,
+                modelName = modelName,
+                apiKey = activeStatus.bearerToken
+            )
+            _uiState.update { it.copy(isProbingUta = false) }
+            res.onSuccess { snap ->
+                _uiState.update { it.copy(utaDaemonSnapshot = snap) }
+                notify("Linked Uta daemon to $endpoint ($modelName)")
+            }.onFailure { err ->
+                notify("Failed to link Uta daemon: ${err.message}")
+            }
+        }
+    }
+
+    fun setUtaPermissionMode(mode: String) {
+        viewModelScope.launch {
+            utaClient.updateUtaPermissionMode(_uiState.value.utaDaemonUrl, mode)
+                .onSuccess { snap ->
+                    _uiState.update { it.copy(utaDaemonSnapshot = snap) }
+                    notify("Set Uta permission mode to '$mode'")
+                }
+                .onFailure { notify("Failed to update Uta mode: ${it.message}") }
+        }
+    }
+
+    fun resetUtaAgentHistory() {
+        viewModelScope.launch {
+            utaClient.resetUtaHistory(_uiState.value.utaDaemonUrl)
+                .onSuccess { notify("Reset Uta agent history") }
+                .onFailure { notify("Failed to reset Uta history: ${it.message}") }
+        }
+    }
+
+    // ── Hayula Agents (drive a `hayula dashboard` on the LAN) ───────────────
+
+    private val hayulaClient = HayulaAgentClient()
+    private var hayulaJob: kotlinx.coroutines.Job? = null
+
+    fun updateHayulaUrl(url: String) = _uiState.update { it.copy(hayulaUrl = url) }
+    fun updateHayulaToken(token: String) = _uiState.update { it.copy(hayulaToken = token) }
+
+    fun probeHayula() {
+        viewModelScope.launch {
+            val s = _uiState.value
+            val snap = hayulaClient.probe(s.hayulaUrl, s.hayulaToken)
+            _uiState.update { it.copy(hayulaSnapshot = snap) }
+        }
+    }
+
+    fun runHayulaTask(task: String, plan: Boolean) {
+        if (task.isBlank() || _uiState.value.hayulaRunning) return
+        hayulaJob = viewModelScope.launch {
+            val s = _uiState.value
+            _uiState.update { it.copy(hayulaRunning = true, hayulaEvents = listOf("▶ $task")) }
+            val runId = hayulaClient.startRun(s.hayulaUrl, s.hayulaToken, task.trim(), plan).getOrElse {
+                notify("Hayula run failed: ${it.message}")
+                _uiState.update { st -> st.copy(hayulaRunning = false) }
+                return@launch
+            }
+            _uiState.update { it.copy(hayulaRunId = runId) }
+            hayulaClient.followRun(s.hayulaUrl, s.hayulaToken, runId) { _, summary, _ ->
+                _uiState.update { st -> st.copy(hayulaEvents = (st.hayulaEvents + summary).takeLast(300)) }
+            }.onFailure { notify("Hayula stream ended: ${it.message}") }
+            _uiState.update { it.copy(hayulaRunning = false) }
+        }
+    }
+
+    fun cancelHayulaRun() {
+        val s = _uiState.value
+        val id = s.hayulaRunId ?: return
+        viewModelScope.launch { hayulaClient.cancelRun(s.hayulaUrl, s.hayulaToken, id) }
     }
 
     // --- Sessions & Prompt Workbench ---
@@ -289,8 +486,9 @@ class StudioViewModel(
     fun sendUserMessage(rawText: String) {
         val text = rawText.trim()
         if (text.isEmpty()) return
-        if (engine.state.value !is EngineState.Ready) {
-            notify("Load a model first from the Models tab.")
+        val backend = _uiState.value.workbenchBackend
+        if (backend == WorkbenchBackend.LOCAL_GGUF && engine.state.value !is EngineState.Ready) {
+            notify("Load a model first from the Models tab, or switch to UTA Agent.")
             return
         }
 
@@ -313,7 +511,8 @@ class StudioViewModel(
     fun editAndRerunMessage(messageId: String, updatedText: String) {
         val clean = updatedText.trim()
         if (clean.isEmpty()) return
-        if (engine.state.value !is EngineState.Ready) {
+        val backend = _uiState.value.workbenchBackend
+        if (backend == WorkbenchBackend.LOCAL_GGUF && engine.state.value !is EngineState.Ready) {
             notify("Load a model first to re-run this turn.")
             return
         }
@@ -337,7 +536,8 @@ class StudioViewModel(
     fun regenerateLastResponse() {
         val session = _uiState.value.activeSession ?: return
         if (session.messages.isEmpty()) return
-        if (engine.state.value !is EngineState.Ready) {
+        val backend = _uiState.value.workbenchBackend
+        if (backend == WorkbenchBackend.LOCAL_GGUF && engine.state.value !is EngineState.Ready) {
             notify("Load a model first to regenerate.")
             return
         }
@@ -354,58 +554,74 @@ class StudioViewModel(
     }
 
     fun stopGeneration() {
+        generationJob?.cancel()
+        _uiState.update { it.copy(isUtaStreaming = false) }
         engine.cancelGeneration()
     }
 
     private fun runAssistantTurn() {
         val session = _uiState.value.activeSession ?: return
+        val backend = _uiState.value.workbenchBackend
         generationJob?.cancel()
-        _uiState.update { it.copy(streamingBuffer = "") }
+        _uiState.update {
+            it.copy(
+                streamingBuffer = "",
+                isUtaStreaming = backend == WorkbenchBackend.UTA_AGENT
+            )
+        }
 
         generationJob = viewModelScope.launch {
             val builder = StringBuilder()
             var finalMetrics: com.localaistudio.app.data.GenerationMetrics? = null
             var failedMessage: String? = null
 
-            engine.generateChat(
-                systemInstruction = session.systemInstruction,
-                messages = session.messages,
-                settings = session.settings
-            ).collect { event ->
-                when (event) {
-                    is GenerationEvent.Token -> {
-                        builder.append(event.text)
-                        _uiState.update { it.copy(streamingBuffer = builder.toString()) }
-                    }
-                    is GenerationEvent.Completed -> {
-                        finalMetrics = event.metrics
-                    }
-                    is GenerationEvent.Failed -> {
-                        failedMessage = event.message
-                    }
-                }
-            }
-
-            val output = builder.toString().trim()
-            if (output.isNotEmpty()) {
-                val assistantMsg = ChatMessage(
-                    role = ChatRole.ASSISTANT,
-                    content = output,
-                    metrics = finalMetrics
+            val eventFlow = if (backend == WorkbenchBackend.UTA_AGENT) {
+                utaClient.streamChatViaUta(_uiState.value.utaDaemonUrl, session.messages)
+            } else {
+                engine.generateChat(
+                    systemInstruction = session.systemInstruction,
+                    messages = session.messages,
+                    settings = session.settings
                 )
-                updateActiveSession { current ->
-                    current.copy(
-                        messages = current.messages + assistantMsg,
-                        updatedAtMs = System.currentTimeMillis()
-                    )
-                }
             }
 
-            _uiState.update { it.copy(streamingBuffer = "") }
-            refreshDeviceSpecs()
+            try {
+                eventFlow.collect { event ->
+                    when (event) {
+                        is GenerationEvent.Token -> {
+                            builder.append(event.text)
+                            _uiState.update { it.copy(streamingBuffer = builder.toString()) }
+                        }
+                        is GenerationEvent.Completed -> {
+                            finalMetrics = event.metrics
+                        }
+                        is GenerationEvent.Failed -> {
+                            failedMessage = event.message
+                        }
+                    }
+                }
+            } finally {
+                val output = builder.toString().trim()
+                if (output.isNotEmpty()) {
+                    val assistantMsg = ChatMessage(
+                        role = ChatRole.ASSISTANT,
+                        content = output,
+                        metrics = finalMetrics
+                    )
+                    updateActiveSession { current ->
+                        current.copy(
+                            messages = current.messages + assistantMsg,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+                    }
+                }
 
-            if (failedMessage != null) {
-                notify(failedMessage!!)
+                _uiState.update { it.copy(streamingBuffer = "", isUtaStreaming = false) }
+                refreshDeviceSpecs()
+
+                if (failedMessage != null) {
+                    notify(failedMessage!!)
+                }
             }
         }
     }
@@ -734,6 +950,7 @@ class StudioViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        utaLocalServer.shutdown()
         downloadJobs.values.forEach { it.cancel() }
         engine.release()
     }

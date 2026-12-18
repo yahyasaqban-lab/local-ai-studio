@@ -42,6 +42,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -94,6 +95,8 @@ fun WorkbenchScreen(
     onRegenerate: () -> Unit,
     onClearSession: () -> Unit,
     onOpenModels: () -> Unit,
+    onOpenUta: () -> Unit,
+    onSetBackend: (WorkbenchBackend) -> Unit,
     onOpenRunSettings: () -> Unit
 ) {
     val session = uiState.activeSession ?: return
@@ -105,11 +108,12 @@ fun WorkbenchScreen(
     var editingMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var editingDraft by remember { mutableStateOf("") }
 
-    val isGenerating = engineState is EngineState.Generating
-    val isReady = engineState is EngineState.Ready
+    val isUtaMode = uiState.workbenchBackend == WorkbenchBackend.UTA_AGENT
+    val isGenerating = (engineState is EngineState.Generating) || uiState.isUtaStreaming
+    val isReady = if (isUtaMode) true else engineState is EngineState.Ready
 
     LaunchedEffect(session.messages.size, uiState.streamingBuffer.length) {
-        val targetIndex = session.messages.size + if (uiState.streamingBuffer.isNotEmpty()) 1 else 0
+        val targetIndex = session.messages.size + if (uiState.streamingBuffer.isNotEmpty() || isGenerating) 1 else 0
         if (targetIndex > 0) {
             listState.animateScrollToItem(targetIndex - 1)
         }
@@ -196,46 +200,63 @@ fun WorkbenchScreen(
             }
         }
 
-        // Active parameters quick-glance bar
+        // Active parameters & Backend quick-glance bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(MaterialTheme.colorScheme.background)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                ParameterPill("T=${String.format("%.2f", session.settings.temperature)}")
-                ParameterPill("P=${String.format("%.2f", session.settings.topP)}")
-                ParameterPill("CTX=${session.settings.contextLength / 1024}K")
-                when (session.settings.structuredOutputMode) {
-                    StructuredOutputMode.JSON_OBJECT -> ParameterPill("JSON")
-                    StructuredOutputMode.CUSTOM_GBNF -> ParameterPill("GBNF")
-                    StructuredOutputMode.NONE -> Unit
+                FilterChip(
+                    selected = !isUtaMode,
+                    onClick = { onSetBackend(WorkbenchBackend.LOCAL_GGUF) },
+                    label = { Text("Local GGUF", style = MaterialTheme.typography.labelSmall) }
+                )
+                FilterChip(
+                    selected = isUtaMode,
+                    onClick = { onSetBackend(WorkbenchBackend.UTA_AGENT) },
+                    label = { Text("UTA Agent", style = MaterialTheme.typography.labelSmall) }
+                )
+                if (!isUtaMode) {
+                    ParameterPill("T=${String.format("%.2f", session.settings.temperature)}")
+                    ParameterPill("CTX=${session.settings.contextLength / 1024}K")
                 }
             }
-            TextButton(
-                onClick = onOpenRunSettings,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-            ) {
-                Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(14.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("Run Settings", style = MaterialTheme.typography.labelMedium)
+            if (isUtaMode) {
+                TextButton(
+                    onClick = onOpenUta,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Text("UTA Hub →", style = MaterialTheme.typography.labelMedium)
+                }
+            } else {
+                TextButton(
+                    onClick = onOpenRunSettings,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Settings", style = MaterialTheme.typography.labelMedium)
+                }
             }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
         // Conversation canvas or empty state
         Box(modifier = Modifier.weight(1f)) {
-            if (session.messages.isEmpty() && uiState.streamingBuffer.isEmpty()) {
+            if (session.messages.isEmpty() && uiState.streamingBuffer.isEmpty() && !isGenerating) {
                 WorkbenchEmptyState(
                     engineState = engineState,
+                    isUtaMode = isUtaMode,
+                    utaDaemonUrl = uiState.utaDaemonUrl,
                     hasInstalledModels = uiState.installedModels.isNotEmpty(),
-                    onOpenModels = onOpenModels,
+                    onOpenModels = if (isUtaMode) onOpenUta else onOpenModels,
                     onPickStarter = { prompt ->
                         if (isReady) {
                             onSendMessage(prompt)
@@ -296,8 +317,11 @@ fun WorkbenchScreen(
                     maxLines = 5,
                     placeholder = {
                         Text(
-                            if (isReady) "Type a prompt to run locally..."
-                            else "Load a local GGUF model to start..."
+                            when {
+                                isUtaMode -> "Send task to UTA v7.1 Agent..."
+                                isReady -> "Type a prompt to run locally..."
+                                else -> "Load a local GGUF model to start..."
+                            }
                         )
                     },
                     shape = RoundedCornerShape(16.dp)
@@ -385,6 +409,8 @@ private fun ParameterPill(text: String) {
 @Composable
 private fun WorkbenchEmptyState(
     engineState: EngineState,
+    isUtaMode: Boolean = false,
+    utaDaemonUrl: String = "http://127.0.0.1:8765",
     hasInstalledModels: Boolean,
     onOpenModels: () -> Unit,
     onPickStarter: (String) -> Unit
@@ -404,10 +430,23 @@ private fun WorkbenchEmptyState(
         )
         Spacer(modifier = Modifier.height(12.dp))
         Text(
-            text = "On-Device AI Workbench",
+            text = if (isUtaMode) "UTA v7.1 Coding Agent" else "On-Device AI Workbench",
             style = MaterialTheme.typography.titleLarge
         )
         Spacer(modifier = Modifier.height(6.dp))
+
+        if (isUtaMode) {
+            Text(
+                text = "Connected to UTA Agent mode ($utaDaemonUrl). Send a coding or shell task below, or open UTA Hub to configure.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            OutlinedButton(onClick = onOpenModels) {
+                Text("Open UTA v7.1 Hub")
+            }
+            return@Column
+        }
 
         when (engineState) {
             is EngineState.Loading -> {
