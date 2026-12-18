@@ -9,10 +9,13 @@ import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
 
+/** Pre-keyring plaintext secrets file; read once for migration, then deleted. */
 @Serializable
-private data class SecretsStore(val huggingFaceToken: String = "")
+private data class LegacySecretsStore(val huggingFaceToken: String = "")
 
-class DesktopRepository {
+class DesktopRepository(
+    private val secrets: SecretStore = KeyringSecretStore.createOrNull() ?: InMemorySecretStore()
+) {
 
     private val json = Json {
         prettyPrint = true
@@ -25,7 +28,11 @@ class DesktopRepository {
 
     private val modelsIndexFile = File(appDataDir, "models_index.json")
     private val sessionsFile = File(appDataDir, "sessions.json")
-    private val secretsFile = File(appDataDir, "studio_secrets.json")
+    private val legacySecretsFile = File(appDataDir, "studio_secrets.json")
+    private val agentSettingsFile = File(appDataDir, "agent_settings.json")
+
+    /** False when no OS keyring was found and secrets are kept for this session only. */
+    val secretsPersistent: Boolean get() = secrets.isPersistent
 
     suspend fun loadModels(): List<LocalModel> = withContext(Dispatchers.IO) {
         val saved = readJsonOrDefault<List<LocalModel>>(modelsIndexFile) { emptyList() }
@@ -118,11 +125,40 @@ class DesktopRepository {
     }
 
     suspend fun loadHuggingFaceToken(): String = withContext(Dispatchers.IO) {
-        readJsonOrDefault(secretsFile) { SecretsStore() }.huggingFaceToken
+        migrateLegacySecrets()
+        secrets.get(SecretKeys.HUGGING_FACE)
     }
 
     suspend fun saveHuggingFaceToken(token: String) = withContext(Dispatchers.IO) {
-        writeJsonAtomic(secretsFile, SecretsStore(huggingFaceToken = token.trim()))
+        secrets.put(SecretKeys.HUGGING_FACE, token)
+    }
+
+    suspend fun loadSecret(key: String): String = withContext(Dispatchers.IO) { secrets.get(key) }
+
+    suspend fun saveSecret(key: String, value: String) = withContext(Dispatchers.IO) { secrets.put(key, value) }
+
+    suspend fun loadAgentSettings(): AgentSettings = withContext(Dispatchers.IO) {
+        readJsonOrDefault(agentSettingsFile) { AgentSettings() }
+    }
+
+    suspend fun saveAgentSettings(settings: AgentSettings) = withContext(Dispatchers.IO) {
+        writeJsonAtomic(agentSettingsFile, settings)
+    }
+
+    /**
+     * Moves a plaintext Hugging Face token from the old secrets file into the keyring.
+     * The file is deleted only when the keyring persists the token; without a keyring
+     * it is left in place so the token isn't lost.
+     */
+    private fun migrateLegacySecrets() {
+        if (!legacySecretsFile.exists()) return
+        val legacy = readJsonOrDefault(legacySecretsFile) { LegacySecretsStore() }.huggingFaceToken.trim()
+        if (legacy.isNotEmpty() && secrets.get(SecretKeys.HUGGING_FACE).isBlank()) {
+            secrets.put(SecretKeys.HUGGING_FACE, legacy)
+        }
+        if (secrets.isPersistent && (legacy.isEmpty() || secrets.get(SecretKeys.HUGGING_FACE).isNotBlank())) {
+            legacySecretsFile.delete()
+        }
     }
 
     fun sanitizeFileName(rawName: String): String {

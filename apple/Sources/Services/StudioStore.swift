@@ -128,13 +128,25 @@ final class StudioStore {
         }
     }
 
+    let secrets = KeychainSecretStore()
+
+    /// Reads the Hugging Face token from the Keychain, first moving any token left in the
+    /// old plaintext `hf_token.txt` into it. The file is deleted only once the Keychain holds it.
     func loadHfToken() -> String {
-        (try? String(contentsOf: tokenUrl, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if FileManager.default.fileExists(atPath: tokenUrl.path) {
+            let legacy = ((try? String(contentsOf: tokenUrl, encoding: .utf8)) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if legacy.isEmpty || !secrets.get(.huggingFace).isEmpty || secrets.set(.huggingFace, legacy) {
+                try? FileManager.default.removeItem(at: tokenUrl)
+            } else {
+                return legacy
+            }
+        }
+        return secrets.get(.huggingFace)
     }
 
     func saveHfToken(_ token: String) {
-        let clean = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        try? clean.write(to: tokenUrl, atomically: true, encoding: .utf8)
+        secrets.set(.huggingFace, token)
     }
 
     func sanitizeFileName(_ raw: String) -> String {

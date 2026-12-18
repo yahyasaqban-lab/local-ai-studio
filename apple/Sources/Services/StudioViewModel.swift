@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 
@@ -215,6 +216,39 @@ final class StudioViewModel: ObservableObject {
         self.sessions = store.loadSessions()
         self.activeSessionId = self.sessions.first?.id
         self.hfToken = store.loadHfToken()
+
+        let agent = AgentSettings.load()
+        self.utaDaemonUrl = agent.utaDaemonUrl
+        self.hayulaUrl = agent.hayulaUrl
+        self.hayulaToken = store.secrets.get(.hayula)
+        var status = UtaServerStatus()
+        status.port = agent.providerPort
+        status.allowLan = agent.providerAllowLan
+        status.bearerToken = store.secrets.get(.providerBearer)
+        self.utaServerStatus = status
+        observeAgentSettings()
+    }
+
+    private var persistCancellables = Set<AnyCancellable>()
+
+    /// Saves connection settings (UserDefaults) and agent tokens (Keychain) shortly after
+    /// any of them changes, including edits made through direct text-field bindings.
+    private func observeAgentSettings() {
+        Publishers.CombineLatest4($utaDaemonUrl, $hayulaUrl, $hayulaToken, $utaServerStatus)
+            .dropFirst()
+            .debounce(for: .milliseconds(400), scheduler: RunLoop.main)
+            .sink { [weak self] uta, hayula, hayulaToken, status in
+                guard let self else { return }
+                AgentSettings(
+                    utaDaemonUrl: uta,
+                    hayulaUrl: hayula,
+                    providerPort: status.port,
+                    providerAllowLan: status.allowLan
+                ).save()
+                self.store.secrets.set(.hayula, hayulaToken)
+                self.store.secrets.set(.providerBearer, status.bearerToken)
+            }
+            .store(in: &persistCancellables)
     }
 
     func showNotice(_ text: String) {

@@ -51,7 +51,7 @@ Pick **Hayula** as the Workbench backend (or press *Chat* in the Agents Hub). Ea
 - Hayula validates the `Host` header, so `--host 0.0.0.0` is rejected by the dashboard. Start it with the LAN IP you'll connect to.
 - Linking to a Hayula host that isn't `localhost` turns on LAN serving for the provider server automatically, so Hayula can reach the model loaded in the app.
 
-Security defaults: the provider server binds to `127.0.0.1`; LAN (`0.0.0.0`) is opt-in with an optional bearer token. Cleartext `http://` clients are limited to localhost / private LAN addresses. Tokens are kept in memory and never logged. GGUF models have no native function calling, so `tools` are described in the system prompt and `<tool_call>{...}</tool_call>` output is converted to OpenAI `tool_calls` (non-streaming requests).
+Security defaults: the provider server binds to `127.0.0.1`; LAN (`0.0.0.0`) is opt-in with an optional bearer token. Cleartext `http://` clients are limited to localhost / private LAN addresses. Tokens (Hugging Face, Hayula, provider bearer) are never logged and are stored only in the OS secure store: the Keychain on iPhone/iPad/macOS, an Android Keystore–encrypted file on Android, and the macOS Keychain / Windows Credential Manager / Linux Secret Service on desktop. Without a keyring (e.g. headless Linux) desktop keeps them for the session only. Agent URLs, the provider port and the LAN toggle are remembered between launches. Older plaintext Hugging Face token files are migrated and deleted on first launch. GGUF models have no native function calling, so `tools` are described in the system prompt and `<tool_call>{...}</tool_call>` output is converted to OpenAI `tool_calls` (non-streaming requests).
 
 ## Building Locally
 

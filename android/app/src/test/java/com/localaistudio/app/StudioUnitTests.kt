@@ -204,4 +204,41 @@ class StudioUnitTests {
         assertEquals("", req.detail)
         assertTrue(req.reasons.isEmpty())
     }
+
+    private class XorCipher : com.localaistudio.app.data.SecretCipher {
+        override fun encrypt(plain: ByteArray) = plain.map { (it.toInt() xor 0x5A).toByte() }.toByteArray()
+        override fun decrypt(blob: ByteArray) = encrypt(blob)
+    }
+
+    @Test
+    fun secretVaultStoresEncryptedValuesAndRemovesBlank() {
+        val dir = kotlin.io.path.createTempDirectory("vault").toFile()
+        val file = java.io.File(dir, "secure_secrets.json")
+        val vault = com.localaistudio.app.data.SecretVault(file, XorCipher())
+
+        vault.put("hayula_token", "  tok-مرحبا-123  ")
+        assertEquals("tok-مرحبا-123", vault.get("hayula_token"))
+        assertTrue("plaintext must not be on disk", !file.readText().contains("tok-"))
+
+        // A second instance reads the same file
+        assertEquals("tok-مرحبا-123", com.localaistudio.app.data.SecretVault(file, XorCipher()).get("hayula_token"))
+
+        vault.put("hayula_token", "")
+        assertEquals("", vault.get("hayula_token"))
+        assertEquals("", vault.get("missing"))
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun secretVaultReturnsEmptyWhenUndecryptable() {
+        val dir = kotlin.io.path.createTempDirectory("vault").toFile()
+        val file = java.io.File(dir, "secure_secrets.json")
+        com.localaistudio.app.data.SecretVault(file, XorCipher()).put("k", "value")
+        val broken = object : com.localaistudio.app.data.SecretCipher {
+            override fun encrypt(plain: ByteArray) = plain
+            override fun decrypt(blob: ByteArray): ByteArray = throw javax.crypto.AEADBadTagException()
+        }
+        assertEquals("", com.localaistudio.app.data.SecretVault(file, broken).get("k"))
+        dir.deleteRecursively()
+    }
 }

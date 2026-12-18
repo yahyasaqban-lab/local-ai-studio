@@ -23,6 +23,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // OS credential store (macOS Keychain, Windows Credential Manager, Linux Secret Service)
+    implementation("com.github.javakeyring:java-keyring:1.0.4")
 
     testImplementation("junit:junit:4.13.2")
 }

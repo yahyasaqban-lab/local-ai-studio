@@ -33,6 +33,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+import com.localaistudio.app.data.AgentSettings
+import com.localaistudio.app.data.SecretKeys
 import com.localaistudio.app.uta.HayulaAgentClient
 import com.localaistudio.app.uta.HayulaApprovalRequest
 import com.localaistudio.app.uta.HayulaSnapshot
@@ -201,6 +203,9 @@ class StudioViewModel(
             val models = repository.loadModels()
             val sessions = repository.loadSessions(specs.recommendedThreads)
             val token = repository.loadHuggingFaceToken()
+            val agent = repository.loadAgentSettings()
+            val hayulaToken = repository.loadSecret(SecretKeys.HAYULA)
+            val providerBearer = repository.loadSecret(SecretKeys.PROVIDER_BEARER)
 
             _uiState.update {
                 it.copy(
@@ -208,9 +213,43 @@ class StudioViewModel(
                     installedModels = models,
                     sessions = sessions,
                     activeSessionId = sessions.first().id,
-                    hfToken = token
+                    hfToken = token,
+                    utaDaemonUrl = agent.utaDaemonUrl,
+                    hayulaUrl = agent.hayulaUrl,
+                    hayulaToken = hayulaToken,
+                    utaServerStatus = it.utaServerStatus.copy(
+                        port = agent.providerPort,
+                        allowLan = agent.providerAllowLan,
+                        bearerToken = providerBearer
+                    )
                 )
             }
+            agentSettingsLoaded = true
+        }
+    }
+
+    // --- Persisted agent connection settings & secrets ---
+
+    private var agentSettingsLoaded = false
+    private var persistAgentJob: kotlinx.coroutines.Job? = null
+
+    /** Saves connection settings and agent tokens shortly after the last change. */
+    private fun persistAgentSettings() {
+        if (!agentSettingsLoaded) return
+        persistAgentJob?.cancel()
+        persistAgentJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(400)
+            val s = _uiState.value
+            repository.saveAgentSettings(
+                AgentSettings(
+                    utaDaemonUrl = s.utaDaemonUrl,
+                    hayulaUrl = s.hayulaUrl,
+                    providerPort = s.utaServerStatus.port,
+                    providerAllowLan = s.utaServerStatus.allowLan
+                )
+            )
+            repository.saveSecret(SecretKeys.HAYULA, s.hayulaToken)
+            repository.saveSecret(SecretKeys.PROVIDER_BEARER, s.utaServerStatus.bearerToken)
         }
     }
 
@@ -250,6 +289,7 @@ class StudioViewModel(
                 bearerToken = bearerToken.trim()
             )
             _uiState.update { it.copy(utaServerStatus = status) }
+            persistAgentSettings()
             notify("UTA Provider active on ${status.preferredEndpointForUta}")
         }.onFailure { err ->
             _uiState.update {
@@ -278,6 +318,7 @@ class StudioViewModel(
 
     fun updateUtaDaemonUrl(url: String) {
         _uiState.update { it.copy(utaDaemonUrl = url) }
+        persistAgentSettings()
     }
 
     fun probeUtaDaemon(silent: Boolean = false) {
@@ -350,11 +391,13 @@ class StudioViewModel(
     fun updateHayulaUrl(url: String) {
         val (cleanUrl, cleanToken) = extractHayulaUrlAndToken(url, _uiState.value.hayulaToken)
         _uiState.update { it.copy(hayulaUrl = cleanUrl, hayulaToken = cleanToken) }
+        persistAgentSettings()
     }
 
     fun updateHayulaToken(token: String) {
         val (_, cleanToken) = extractHayulaUrlAndToken("", token)
         _uiState.update { it.copy(hayulaToken = cleanToken) }
+        persistAgentSettings()
     }
 
     fun probeHayula() {

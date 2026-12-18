@@ -35,6 +35,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 
+import com.localaistudio.desktop.data.AgentSettings
+import com.localaistudio.desktop.data.SecretKeys
 import com.localaistudio.desktop.uta.HayulaAgentClient
 import com.localaistudio.desktop.uta.HayulaApprovalRequest
 import com.localaistudio.desktop.uta.HayulaSnapshot
@@ -200,14 +202,29 @@ class DesktopController(
             val models = repository.loadModels()
             val sessions = repository.loadSessions()
             val token = repository.loadHuggingFaceToken()
+            val agent = repository.loadAgentSettings()
+            val hayulaToken = repository.loadSecret(SecretKeys.HAYULA)
+            val providerBearer = repository.loadSecret(SecretKeys.PROVIDER_BEARER)
             _uiState.update {
                 it.copy(
                     hostSpecs = queryHostSpecs(repository.modelsDir),
                     installedModels = models,
                     sessions = sessions,
                     activeSessionId = sessions.first().id,
-                    hfToken = token
+                    hfToken = token,
+                    utaDaemonUrl = agent.utaDaemonUrl,
+                    hayulaUrl = agent.hayulaUrl,
+                    hayulaToken = hayulaToken,
+                    utaServerStatus = it.utaServerStatus.copy(
+                        port = agent.providerPort,
+                        allowLan = agent.providerAllowLan,
+                        bearerToken = providerBearer
+                    )
                 )
+            }
+            agentSettingsLoaded = true
+            if (!repository.secretsPersistent) {
+                showNotice("No system keyring found: tokens are kept for this session only.")
             }
             probeUtaDaemon(silent = true)
             probeHayula()
@@ -235,6 +252,31 @@ class DesktopController(
         _notices.tryEmit(message)
     }
 
+    // --- Persisted agent connection settings & secrets ---
+
+    private var agentSettingsLoaded = false
+    private var persistAgentJob: kotlinx.coroutines.Job? = null
+
+    /** Saves connection settings and agent tokens shortly after the last change. */
+    private fun persistAgentSettings() {
+        if (!agentSettingsLoaded) return
+        persistAgentJob?.cancel()
+        persistAgentJob = scope.launch {
+            kotlinx.coroutines.delay(400)
+            val s = _uiState.value
+            repository.saveAgentSettings(
+                AgentSettings(
+                    utaDaemonUrl = s.utaDaemonUrl,
+                    hayulaUrl = s.hayulaUrl,
+                    providerPort = s.utaServerStatus.port,
+                    providerAllowLan = s.utaServerStatus.allowLan
+                )
+            )
+            repository.saveSecret(SecretKeys.HAYULA, s.hayulaToken)
+            repository.saveSecret(SecretKeys.PROVIDER_BEARER, s.utaServerStatus.bearerToken)
+        }
+    }
+
     // --- UTA v7.1 Integration ---
 
     fun startUtaLocalServer(port: Int, allowLan: Boolean, bearerToken: String) {
@@ -251,6 +293,7 @@ class DesktopController(
                     )
                 )
             }
+            persistAgentSettings()
             showNotice("UTA Local Provider running on http://localhost:$cleanPort/v1")
         }.onFailure { err ->
             _uiState.update {
@@ -279,6 +322,7 @@ class DesktopController(
 
     fun updateUtaDaemonUrl(url: String) {
         _uiState.update { it.copy(utaDaemonUrl = url) }
+        persistAgentSettings()
     }
 
     fun probeUtaDaemon(silent: Boolean = false) {
@@ -352,11 +396,13 @@ class DesktopController(
     fun updateHayulaUrl(url: String) {
         val (cleanUrl, cleanToken) = extractHayulaUrlAndToken(url, _uiState.value.hayulaToken)
         _uiState.update { it.copy(hayulaUrl = cleanUrl, hayulaToken = cleanToken) }
+        persistAgentSettings()
     }
 
     fun updateHayulaToken(token: String) {
         val (_, cleanToken) = extractHayulaUrlAndToken("", token)
         _uiState.update { it.copy(hayulaToken = cleanToken) }
+        persistAgentSettings()
     }
 
     fun probeHayula() {
