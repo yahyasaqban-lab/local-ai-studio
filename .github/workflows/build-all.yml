@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   android:
     name: Android APK (arm64-v8a + x86_64)
@@ -40,7 +44,7 @@ jobs:
 
   macos-desktop:
     name: macOS Desktop (.dmg with Metal GPU)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
