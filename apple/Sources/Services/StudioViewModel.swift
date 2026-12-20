@@ -51,14 +51,15 @@ final class StudioViewModel: ObservableObject {
     private lazy var utaLocalServer: UtaLocalServer = UtaLocalServer(
         engine: engine,
         snapshotProvider: { [weak self] in
-            await MainActor.run { () -> (installed: [LocalModel], loaded: LocalModel?, settings: RunSettings) in
-                guard let self else { return ([], nil, RunSettings()) }
+            let vm = self
+            return await MainActor.run { () -> (installed: [LocalModel], loaded: LocalModel?, settings: RunSettings) in
+                guard let vm else { return ([], nil, RunSettings()) }
                 var loaded: LocalModel?
-                switch self.engineState {
+                switch vm.engineState {
                 case let .ready(m, _), let .generating(m, _): loaded = m
                 default: break
                 }
-                return (self.installedModels, loaded, self.activeSession?.settings ?? RunSettings())
+                return (vm.installedModels, loaded, vm.activeSession?.settings ?? RunSettings())
             }
         },
         ensureLoaded: { [weak self] model in
@@ -529,7 +530,8 @@ final class StudioViewModel: ObservableObject {
         hayulaPendingApproval = nil
         isUtaStreaming = true
         let url = hayulaUrl, token = hayulaToken
-        generationTask = Task {
+        generationTask = Task { [weak self] in
+            guard let self else { return }
             var accumulated = ""
             var finalMetrics: GenerationMetrics?
             var errorMsg: String?
@@ -538,10 +540,12 @@ final class StudioViewModel: ObservableObject {
                 token: token,
                 prompt: prompt,
                 onRunStarted: { [weak self] id in
-                    Task { @MainActor in self?.hayulaRunId = id }
+                    let vm = self
+                    Task { @MainActor in vm?.hayulaRunId = id }
                 },
                 onApproval: { [weak self] req in
-                    Task { @MainActor in self?.hayulaPendingApproval = req }
+                    let vm = self
+                    Task { @MainActor in vm?.hayulaPendingApproval = req }
                 }
             )
             for await event in stream {
@@ -737,17 +741,19 @@ final class StudioViewModel: ObservableObject {
         hayulaRunning = true
         hayulaPendingApproval = nil
         hayulaEvents = ["▶ \(clean)"]
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             do {
                 let runId = try await hayulaClient.startRun(rawUrl: url, token: token, task: clean, plan: plan)
                 hayulaRunId = runId
                 try await hayulaClient.followRun(rawUrl: url, token: token, runId: runId) { [weak self] type, line, approval in
+                    let vm = self
                     Task { @MainActor in
-                        guard let self else { return }
-                        self.hayulaEvents = Array((self.hayulaEvents + [line]).suffix(300))
+                        guard let vm else { return }
+                        vm.hayulaEvents = Array((vm.hayulaEvents + [line]).suffix(300))
                         switch type {
-                        case "approval_request": self.hayulaPendingApproval = approval
-                        case "approval_decision", "run_end": self.hayulaPendingApproval = nil
+                        case "approval_request": vm.hayulaPendingApproval = approval
+                        case "approval_decision", "run_end": vm.hayulaPendingApproval = nil
                         default: break
                         }
                     }
@@ -885,7 +891,8 @@ final class StudioViewModel: ObservableObject {
         activeDownloads[id] = DownloadProgressItem(id: id, displayName: displayName, bytesDownloaded: 0, totalBytes: expected)
 
         let token = hfToken
-        downloadTasks[id] = Task {
+        downloadTasks[id] = Task { [weak self] in
+            guard let self else { return }
             defer {
                 downloadTasks.removeValue(forKey: id)
                 activeDownloads.removeValue(forKey: id)
@@ -897,9 +904,10 @@ final class StudioViewModel: ObservableObject {
                     downloadUrl: url,
                     displayName: displayName,
                     hfToken: token
-                ) { dl, total in
-                    Task { @MainActor [weak self] in
-                        self?.activeDownloads[id] = DownloadProgressItem(
+                ) { [weak self] dl, total in
+                    let vm = self
+                    Task { @MainActor in
+                        vm?.activeDownloads[id] = DownloadProgressItem(
                             id: id,
                             displayName: displayName,
                             bytesDownloaded: dl,
