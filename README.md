@@ -83,6 +83,12 @@ cd android
 ```
 
 ### macOS & Windows Desktop
+
+> **macOS first launch:** Because the prebuilt `.dmg` is not notarized with a paid Apple Developer certificate, macOS may show *"Apple could not verify Local AI Studio.app"*. Clear the quarantine flag once in Terminal:
+> ```bash
+> xattr -cr "/Applications/Local AI Studio.app"
+> ```
+> Or go to **System Settings → Privacy & Security → Open Anyway**.
 ```bash
 # 1. Build native llama_studio library (Metal enabled automatically on macOS)
 cmake -S desktop/native -B desktop/native/build -DCMAKE_BUILD_TYPE=Release
